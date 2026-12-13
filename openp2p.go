@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,6 +49,12 @@ func findOpenP2P() string {
 		candidate := filepath.Join(dir, "BakaRemote", "openp2p", name)
 		if fileExists(candidate) {
 			return candidate
+		}
+		versions, _ := filepath.Glob(filepath.Join(dir, "BakaRemote", "openp2p", "*", name))
+		for i := len(versions) - 1; i >= 0; i-- {
+			if validateOpenP2P(versions[i]) == nil {
+				return versions[i]
+			}
 		}
 	}
 	return ""
@@ -97,6 +104,9 @@ func downloadOpenP2P() (string, error) {
 		return "", fmt.Errorf("读取 Release 信息失败：%w", err)
 	}
 	assetName := "openp2p-" + strings.TrimPrefix(release.TagName, "v") + ".windows-amd64.zip"
+	if !validReleaseTag(release.TagName) {
+		return "", errors.New("OpenP2P Release 版本标签格式无效")
+	}
 	var asset *struct {
 		Name   string `json:"name"`
 		Size   int64  `json:"size"`
@@ -111,6 +121,10 @@ func downloadOpenP2P() (string, error) {
 	}
 	if asset == nil {
 		return "", fmt.Errorf("官方 Release 中没有找到 %s", assetName)
+	}
+	assetURL, err := url.Parse(asset.URL)
+	if err != nil || assetURL.Scheme != "https" || assetURL.Host != "github.com" {
+		return "", errors.New("OpenP2P 安装包链接不是受信任的 GitHub HTTPS 地址")
 	}
 	if asset.Size < 1024 || asset.Size > 80*1024*1024 {
 		return "", errors.New("官方安装包大小异常")
@@ -168,6 +182,22 @@ func downloadOpenP2P() (string, error) {
 		return destination, nil
 	}
 	return "", errors.New("OpenP2P 官方安装包中缺少 openp2p.exe")
+}
+
+func validReleaseTag(tag string) bool {
+	tag = strings.TrimPrefix(tag, "v")
+	if tag == "" || len(tag) > 64 {
+		return false
+	}
+	if tag == "." || tag == ".." || strings.HasPrefix(tag, ".") {
+		return false
+	}
+	for _, char := range tag {
+		if !((char >= '0' && char <= '9') || (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || char == '.' || char == '-' || char == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func extractVerifiedFile(file *zip.File, destination string) error {

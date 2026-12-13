@@ -45,7 +45,7 @@ func TestUnknownSSHHostRequiresOneTimeFingerprint(t *testing.T) {
 		t.Fatal(err)
 	}
 	fingerprint := ssh.FingerprintSHA256(key)
-	callback, err := systemKnownHostsCallback("officepc1", fingerprint)
+	callback, err := systemKnownHostsCallback("officepc1", "192.0.2.10", fingerprint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,12 +53,41 @@ func TestUnknownSSHHostRequiresOneTimeFingerprint(t *testing.T) {
 	if err := callback("ignored-alias", remote, key); err != nil {
 		t.Fatalf("verified one-time fingerprint was rejected: %v", err)
 	}
-	callback, err = systemKnownHostsCallback("officepc1", "SHA256:not-the-key")
+	callback, err = systemKnownHostsCallback("officepc1", "192.0.2.10", "SHA256:not-the-key")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := callback("ignored-alias", remote, key); err == nil {
 		t.Fatal("incorrect fingerprint was accepted")
+	}
+}
+
+func TestUnknownSSHHostAcceptsMatchingNodeOrAddressFingerprint(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("USERPROFILE", root)
+	sshDir := filepath.Join(root, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(sshDir, "known_hosts")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback, err := systemKnownHostsCallback("officepc1", "192.0.2.10", ssh.FingerprintSHA256(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 10022}
+	if err := callback("ignored-alias", remote, key); err != nil {
+		t.Fatalf("matching unknown-host fingerprint was rejected: %v", err)
 	}
 }
 
@@ -90,7 +119,7 @@ func TestKnownHostMismatchCannotBeOverriddenWithFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callback, err := systemKnownHostsCallback("officepc1", ssh.FingerprintSHA256(newKey))
+	callback, err := systemKnownHostsCallback("officepc1", "192.0.2.10", ssh.FingerprintSHA256(newKey))
 	if err != nil {
 		t.Fatal(err)
 	}

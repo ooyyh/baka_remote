@@ -41,6 +41,7 @@ function App() {
   const [modal, setModal] = useState<'add' | 'settings' | null>(null)
   const [draft, setDraft] = useState<SettingsForm>({ nodeName: '', token: '', openP2pPath: '', startOnBoot: false, peers: [] })
   const draftInitialized = useRef(false)
+  const startupNoticeShown = useRef(false)
   const [device, setDevice] = useState<DeviceForm>({ name: '', nodeName: '', protocol: 'tcp', host: '127.0.0.1', port: 3389, localPort: 13389 })
   const [transferPeerID, setTransferPeerID] = useState('')
   const [transferDirection, setTransferDirection] = useState<'upload'|'download'>('upload')
@@ -56,6 +57,10 @@ function App() {
     try {
       const next = await GetState()
       setState(next)
+      if (next.startupNotice && !startupNoticeShown.current) {
+        startupNoticeShown.current = true
+        showNotice(next.startupNotice)
+      }
       if (!draftInitialized.current) {
         setDraft({ ...next.settings, token: '' })
         draftInitialized.current = true

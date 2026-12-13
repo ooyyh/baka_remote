@@ -83,7 +83,7 @@ func transferFile(ctx context.Context, manager *TunnelManager, binary, token, no
 	if err := ctx.Err(); err != nil {
 		return TransferResult{}, err
 	}
-	hostKeyCallback, err := systemKnownHostsCallback(peer.NodeName, request.TrustedFingerprint)
+	hostKeyCallback, err := systemKnownHostsCallback(peer.NodeName, peer.Host, request.TrustedFingerprint)
 	if err != nil {
 		return TransferResult{}, err
 	}
@@ -155,7 +155,7 @@ func validateTransferRequest(peer Peer, request TransferRequest) error {
 	return validateConnectRequest(ConnectRequest{PeerNode: peer.NodeName, Protocol: "tcp", TargetHost: peer.Host, TargetPort: peer.Port, LocalPort: peer.LocalPort})
 }
 
-func systemKnownHostsCallback(peerHost, trustedFingerprint string) (ssh.HostKeyCallback, error) {
+func systemKnownHostsCallback(peerNode, peerHost, trustedFingerprint string) (ssh.HostKeyCallback, error) {
 	knownHostsPath := filepath.Join(os.Getenv("USERPROFILE"), ".ssh", "known_hosts")
 	if os.Getenv("USERPROFILE") == "" {
 		if current, err := user.Current(); err == nil {
@@ -166,34 +166,46 @@ func systemKnownHostsCallback(peerHost, trustedFingerprint string) (ssh.HostKeyC
 		return nil, errors.New("找不到当前用户主目录")
 	}
 	if _, err := os.Stat(knownHostsPath); err != nil {
-		return func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			fingerprint := ssh.FingerprintSHA256(key)
-			if strings.TrimSpace(trustedFingerprint) != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(trustedFingerprint)), []byte(fingerprint)) == 1 {
-				return nil
-			}
-			return fmt.Errorf("当前用户尚未配置 known_hosts。请通过独立可信渠道核对主机指纹 %s，再将完整指纹粘贴到确认栏。确认只作用于本次连接", fingerprint)
-		}, nil
+		return fingerprintCallback(trustedFingerprint, true), nil
 	}
 	callback, err := knownhosts.New(knownHostsPath)
 	if err != nil {
 		return nil, fmt.Errorf("读取 SSH known_hosts 失败：%w", err)
 	}
-	hostKeyAddress := knownhosts.Normalize(net.JoinHostPort(peerHost, "22"))
+	addresses := []string{net.JoinHostPort(peerNode, "22"), net.JoinHostPort(peerHost, "22")}
 	return func(_ string, remote net.Addr, key ssh.PublicKey) error {
-		err := callback(hostKeyAddress, remote, key)
-		if err == nil {
-			return nil
+		var recordedMismatch error
+		for _, address := range addresses {
+			err := callback(address, remote, key)
+			if err == nil {
+				return nil
+			}
+			var keyError *knownhosts.KeyError
+			if !errors.As(err, &keyError) {
+				return err
+			}
+			if len(keyError.Want) > 0 && recordedMismatch == nil {
+				recordedMismatch = err
+			}
 		}
-		var keyError *knownhosts.KeyError
-		if !errors.As(err, &keyError) || len(keyError.Want) != 0 {
-			return err
+		if recordedMismatch != nil {
+			return recordedMismatch
 		}
+		return fingerprintCallback(trustedFingerprint, false)("", remote, key)
+	}, nil
+}
+
+func fingerprintCallback(trustedFingerprint string, missingFile bool) ssh.HostKeyCallback {
+	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		fingerprint := ssh.FingerprintSHA256(key)
 		if strings.TrimSpace(trustedFingerprint) != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(trustedFingerprint)), []byte(fingerprint)) == 1 {
 			return nil
 		}
+		if missingFile {
+			return fmt.Errorf("当前用户尚未配置 known_hosts。请通过独立可信渠道核对主机指纹 %s，再将完整指纹粘贴到确认栏。确认只作用于本次连接", fingerprint)
+		}
 		return fmt.Errorf("SSH 主机尚未信任。请通过独立可信渠道核对 SHA256 指纹 %s，然后在指纹确认栏粘贴该完整指纹并重试；此确认只对本次传输生效", fingerprint)
-	}, nil
+	}
 }
 
 func uploadFile(ctx context.Context, client *sftp.Client, request TransferRequest) (TransferResult, error) {

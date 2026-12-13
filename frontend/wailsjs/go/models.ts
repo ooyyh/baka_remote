@@ -96,6 +96,7 @@ export namespace main {
 	    tunnel?: TunnelStatus;
 	    host?: TunnelStatus;
 	    platform: string;
+	    startupNotice?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new AppState(source);
@@ -110,6 +111,7 @@ export namespace main {
 	        this.tunnel = this.convertValues(source["tunnel"], TunnelStatus);
 	        this.host = this.convertValues(source["host"], TunnelStatus);
 	        this.platform = source["platform"];
+	        this.startupNotice = source["startupNotice"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

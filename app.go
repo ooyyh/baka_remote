@@ -22,6 +22,7 @@ type App struct {
 	settings       Settings
 	manager        *TunnelManager
 	host           *TunnelManager
+	startupNotice  string
 }
 
 type Settings struct {
@@ -50,6 +51,7 @@ type AppState struct {
 	Tunnel           *TunnelStatus `json:"tunnel,omitempty"`
 	Host             *TunnelStatus `json:"host,omitempty"`
 	Platform         string        `json:"platform"`
+	StartupNotice    string        `json:"startupNotice,omitempty"`
 }
 
 func NewApp() *App { return &App{manager: NewTunnelManager(), host: NewTunnelManager()} }
@@ -60,20 +62,29 @@ func (a *App) startup(ctx context.Context) {
 	settings, err := loadSettings()
 	if err == nil {
 		a.settings = settings
+	} else if !errors.Is(err, os.ErrNotExist) {
+		a.startupNotice = "读取加密设置失败，请检查系统凭据库或重新配置"
+	}
+	needsSave := false
+	if a.settings.NodeName == "" {
+		a.settings.NodeName = defaultNodeName()
+		needsSave = true
+	}
+	if a.settings.OpenP2PPath == "" {
+		a.settings.OpenP2PPath = findOpenP2P()
 	}
 	bootstrapToken := os.Getenv("BAKA_REMOTE_BOOTSTRAP_TOKEN")
 	_ = os.Unsetenv("BAKA_REMOTE_BOOTSTRAP_TOKEN")
 	if a.settings.Token == "" && bootstrapToken != "" {
 		if _, err := strconv.ParseUint(bootstrapToken, 10, 64); err == nil {
 			a.settings.Token = bootstrapToken
-			_ = saveSettings(a.settings)
+			needsSave = true
 		}
 	}
-	if a.settings.NodeName == "" {
-		a.settings.NodeName = defaultNodeName()
-	}
-	if a.settings.OpenP2PPath == "" {
-		a.settings.OpenP2PPath = findOpenP2P()
+	if needsSave {
+		if err := saveSettings(a.settings); err != nil {
+			a.startupNotice = "保存加密设置失败：" + err.Error()
+		}
 	}
 }
 
@@ -104,7 +115,7 @@ func (a *App) State() AppState {
 	}
 	hasToken := strings.TrimSpace(settings.Token) != ""
 	settings.Token = ""
-	return AppState{Settings: settings, HasToken: hasToken, OpenP2PInstalled: installed, OpenP2PVersion: version, Tunnel: a.manager.Status(), Host: a.host.Status(), Platform: runtime.GOOS}
+	return AppState{Settings: settings, HasToken: hasToken, OpenP2PInstalled: installed, OpenP2PVersion: version, Tunnel: a.manager.Status(), Host: a.host.Status(), Platform: runtime.GOOS, StartupNotice: a.startupNotice}
 }
 
 func (a *App) SaveSettings(input Settings) (AppState, error) {

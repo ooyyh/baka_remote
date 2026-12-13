@@ -290,7 +290,7 @@ func copyOpenP2PToSession(source, workDir string) (string, error) {
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 128*1024*1024 {
 		return "", errors.New("OpenP2P 可执行文件大小或类型异常")
 	}
-	name := filepath.Base(source)
+	name := "openp2p" + filepath.Ext(source)
 	if name == "." || name == string(filepath.Separator) || name == "" {
 		return "", errors.New("OpenP2P 可执行文件名无效")
 	}

@@ -107,3 +107,16 @@ func TestOpenP2PLogRedactsToken(t *testing.T) {
 		t.Fatalf("redacted marker missing from %q", manager.log.String())
 	}
 }
+
+func TestValidOpenP2PReleaseTag(t *testing.T) {
+	for _, tag := range []string{"v3.25.11", "4.0.0-rc1", "v1.2.3_build"} {
+		if !validReleaseTag(tag) {
+			t.Errorf("valid release tag rejected: %q", tag)
+		}
+	}
+	for _, tag := range []string{"", "..", "v3/../../evil", "v1.2.3\\payload", strings.Repeat("a", 65)} {
+		if validReleaseTag(tag) {
+			t.Errorf("invalid release tag accepted: %q", tag)
+		}
+	}
+}
