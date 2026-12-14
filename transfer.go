@@ -61,25 +61,10 @@ func transferFile(ctx context.Context, manager *TunnelManager, binary, token, no
 		return TransferResult{}, err
 	}
 	defer manager.Stop()
-	address := status.LocalAddress
-	deadline := time.NewTimer(45 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(300 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		conn, err := net.DialTimeout("tcp", address, 250*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return TransferResult{}, ctx.Err()
-		case <-deadline.C:
-			return TransferResult{}, fmt.Errorf("等待 OpenP2P SSH 通道就绪超时：%w", err)
-		case <-ticker.C:
-		}
+	if err := manager.WaitConnected(ctx, 45*time.Second); err != nil {
+		return TransferResult{}, err
 	}
+	address := status.LocalAddress
 	if err := ctx.Err(); err != nil {
 		return TransferResult{}, err
 	}

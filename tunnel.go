@@ -40,6 +40,8 @@ type TunnelStatus struct {
 
 type TunnelManager struct {
 	mu           sync.Mutex
+	stopping     bool
+	stopDone     chan struct{}
 	cmd          *exec.Cmd
 	workDir      string
 	done         chan struct{}
@@ -52,12 +54,52 @@ type TunnelManager struct {
 
 func NewTunnelManager() *TunnelManager { return &TunnelManager{} }
 
+func (m *TunnelManager) Done() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.done
+}
+
 func (m *TunnelManager) Status() *TunnelStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	status := m.status
 	status.Log = m.log.String()
 	return &status
+}
+
+func (m *TunnelManager) WaitConnected(ctx context.Context, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		m.mu.Lock()
+		connected := m.status.Connected
+		running := m.cmd != nil
+		lastLog := ""
+		if m.log.Len() > 0 {
+			lines := strings.Split(m.log.String(), "\n")
+			lastLog = lines[len(lines)-1]
+		}
+		m.mu.Unlock()
+		if connected {
+			return nil
+		}
+		if !running {
+			if lastLog != "" {
+				return fmt.Errorf("OpenP2P 隧道进程已退出：%s", lastLog)
+			}
+			return errors.New("OpenP2P 隧道进程已退出")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return errors.New("等待 OpenP2P 远端服务隧道就绪超时")
+		case <-ticker.C:
+		}
+	}
 }
 
 func (m *TunnelManager) Start(binary, token string, request ConnectRequest) (TunnelStatus, error) {
@@ -74,6 +116,10 @@ func (m *TunnelManager) Start(binary, token string, request ConnectRequest) (Tun
 		return *m.Status(), err
 	}
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return *m.Status(), errors.New("OpenP2P 会话正在关闭")
+	}
 	if m.cmd != nil {
 		m.mu.Unlock()
 		return *m.Status(), errors.New("已有远程连接，请先断开")
@@ -127,7 +173,6 @@ func (m *TunnelManager) Start(binary, token string, request ConnectRequest) (Tun
 	m.mu.Unlock()
 	go m.readOutput(ctx, stdout)
 	go m.readOutput(ctx, stderr)
-	go m.waitForMapping(ctx, cmd, request.Protocol, request.LocalPort)
 	go func() {
 		defer close(done)
 		err := cmd.Wait()
@@ -190,40 +235,14 @@ func (m *TunnelManager) appendLogLocked(line string) {
 	}
 }
 
-func (m *TunnelManager) waitForMapping(ctx context.Context, cmd *exec.Cmd, protocol string, port int) {
-	if protocol != "tcp" {
-		return
-	}
-	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	ticker := time.NewTicker(350 * time.Millisecond)
-	defer ticker.Stop()
-	timer := time.NewTimer(45 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			return
-		case <-ticker.C:
-			conn, err := net.DialTimeout("tcp", address, 250*time.Millisecond)
-			if err != nil {
-				continue
-			}
-			_ = conn.Close()
-			m.mu.Lock()
-			if m.cmd == cmd {
-				m.status.Connected = true
-				m.appendLogLocked("本地回环隧道已就绪：" + address)
-			}
-			m.mu.Unlock()
-			return
-		}
-	}
-}
-
 func (m *TunnelManager) Stop() (TunnelStatus, error) {
 	m.mu.Lock()
+	if m.stopping {
+		stopDone := m.stopDone
+		m.mu.Unlock()
+		<-stopDone
+		return *m.Status(), nil
+	}
 	cmd, cancel, done := m.cmd, m.cancel, m.done
 	if cmd == nil || cmd.Process == nil {
 		m.status.Running = false
@@ -232,6 +251,9 @@ func (m *TunnelManager) Stop() (TunnelStatus, error) {
 		m.mu.Unlock()
 		return status, nil
 	}
+	m.stopping = true
+	m.stopDone = make(chan struct{})
+	stopDone := m.stopDone
 	m.cmd = nil
 	m.status.Running = false
 	m.status.Connected = false
@@ -242,14 +264,24 @@ func (m *TunnelManager) Stop() (TunnelStatus, error) {
 		cancel()
 	}
 	m.mu.Unlock()
-	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return *m.Status(), err
+	err := cmd.Process.Kill()
+	if errors.Is(err, os.ErrProcessDone) {
+		err = nil
 	}
 	if done != nil {
 		<-done
 	}
 	_ = os.RemoveAll(workDir)
-	return *m.Status(), nil
+	m.mu.Lock()
+	m.cancel = nil
+	m.done = nil
+	m.stopping = false
+	m.stopDone = nil
+	close(stopDone)
+	status := m.status
+	status.Log = m.log.String()
+	m.mu.Unlock()
+	return status, err
 }
 
 func uniqueNode(base string) string {
@@ -355,6 +387,10 @@ func (m *TunnelManager) StartHost(binary, token, node string) (TunnelStatus, err
 		return *m.Status(), errors.New("本机节点名称需为 8–31 位")
 	}
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return *m.Status(), errors.New("OpenP2P 会话正在关闭")
+	}
 	if m.cmd != nil {
 		m.mu.Unlock()
 		return *m.Status(), errors.New("OpenP2P 节点已在运行")

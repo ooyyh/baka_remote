@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { AddDevice, CancelTransfer, Connect, DeletePeer, Disconnect, GetState, InstallOpenP2P, OpenRDP, PickOpenP2P, PickTransferFile, PickTransferSavePath, SaveSettings, StartHost, StopHost, TransferFile } from '../wailsjs/go/main/App'
+import { AddDevice, ApproveDesktopPairing, CancelDesktopHostStart, CancelDesktopViewerStart, CancelTransfer, Connect, DeletePeer, DesktopViewerCommand, Disconnect, GetState, InstallOpenP2P, OpenRDP, PickOpenP2P, PickTransferFile, PickTransferSavePath, RenewDesktopPairingCode, SaveSettings, StartDesktopHost, StartDesktopViewer, StartHost, StopDesktopHost, StopDesktopViewer, StopHost, TransferFile } from '../wailsjs/go/main/App'
 import type { main } from '../wailsjs/go/models'
+import { EventsOn } from '../wailsjs/runtime/runtime'
+import DesktopPage, { type DesktopFrame, type DesktopPairRequest } from './DesktopPage'
 
-type Page = 'home' | 'devices' | 'files' | 'sessions' | 'settings'
+type Page = 'home' | 'devices' | 'desktop' | 'files' | 'sessions' | 'settings'
 type DeviceForm = { name: string; nodeName: string; protocol: string; host: string; port: number; localPort: number }
 type SettingsForm = Pick<main.Settings, 'nodeName' | 'token' | 'openP2pPath' | 'startOnBoot' | 'peers'>
 type TransferPayload = { peerId: string; direction: 'upload' | 'download'; username: string; password: string; localPath: string; remotePath: string; trustedFingerprint: string }
@@ -52,11 +54,23 @@ function App() {
   const [transferFingerprint, setTransferFingerprint] = useState('')
   const [transferFingerprintPeerID, setTransferFingerprintPeerID] = useState('')
   const [transferMessage, setTransferMessage] = useState('')
+  const [pairRequests, setPairRequests] = useState<DesktopPairRequest[]>([])
+  const dismissedPairIDs = useRef(new Set<string>())
+  const [desktopFrame, setDesktopFrame] = useState<DesktopFrame | null>(null)
+  const desktopInputQueue = useRef<Promise<void>>(Promise.resolve())
+  const [desktopViewer, setDesktopViewer] = useState<main.DesktopViewerState | null>(null)
+  const [desktopPeerID, setDesktopPeerID] = useState('')
+  const [desktopPairCode, setDesktopPairCode] = useState('')
+  const [desktopNotice, setDesktopNotice] = useState('')
+  const [desktopHostStarting, setDesktopHostStarting] = useState(false)
+  const [desktopViewerStarting, setDesktopViewerStarting] = useState(false)
 
   const refresh = async () => {
     try {
       const next = await GetState()
       setState(next)
+      const pendingPairIDs = new Set((next.desktopHost?.pending ?? []).map(request => request.id))
+      for (const id of dismissedPairIDs.current) if (!pendingPairIDs.has(id)) dismissedPairIDs.current.delete(id)
       if (next.startupNotice && !startupNoticeShown.current) {
         startupNoticeShown.current = true
         showNotice(next.startupNotice)
@@ -70,6 +84,19 @@ function App() {
   }
 
   useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    const offPair = EventsOn('desktop:pair-request', (request: DesktopPairRequest) => {
+      dismissedPairIDs.current.delete(request.id)
+      setPairRequests(current => [...current.filter(item => item.id !== request.id), request])
+      setDesktopNotice(`收到来自 ${request.remote} 的桌面控制请求，请审核后再批准。`)
+      setPage('desktop')
+    })
+    const offPairResolved = EventsOn('desktop:pair-resolved', (id: string) => { dismissedPairIDs.current.add(id); setPairRequests(current => current.filter(item => item.id !== id)) })
+    const offFrame = EventsOn('desktop:frame', (frame: DesktopFrame) => setDesktopFrame(frame))
+    const offDisconnected = EventsOn('desktop:disconnected', (reason: string) => { setDesktopViewer(null); setDesktopFrame(null); setDesktopNotice(reason) })
+    const offHostDisconnected = EventsOn('desktop:host-disconnected', (reason: string) => { dismissedPairIDs.current.clear(); setPairRequests([]); setDesktopHostStarting(false); setDesktopNotice(reason); void refresh() })
+    return () => { offPair(); offPairResolved(); offFrame(); offDisconnected(); offHostDisconnected() }
+  }, [])
   useEffect(() => {
     const id = window.setInterval(() => { void refresh() }, 2800)
     return () => window.clearInterval(id)
@@ -136,14 +163,37 @@ function App() {
     } finally { setBusy(false); await refresh() }
   }
 
+  const approveDesktop = async (request: DesktopPairRequest, approved: boolean) => {
+    try { await ApproveDesktopPairing(request.id, approved); setPairRequests(items => items.filter(item => item.id !== request.id)); showNotice(approved ? '已批准一次桌面会话' : '已拒绝桌面请求'); window.setTimeout(() => { void refresh() }, 700) }
+    catch (error) { showNotice(String(error)) }
+  }
+  const toggleDesktopHost = async () => {
+    const starting = !state?.desktopHost.running
+    if (starting) setDesktopHostStarting(true)
+    try { if (state?.desktopHost.running) { await StopDesktopHost(); setPairRequests([]) } else await StartDesktopHost(); await refresh() }
+    catch (error) { const message = error instanceof Error ? error.message : String(error); if (!message.toLowerCase().includes('cancel')) showNotice(message) }
+    finally { setDesktopHostStarting(false) }
+  }
+  const startDesktopViewer = async () => {
+    if (!desktopPeerID || desktopPairCode.length !== 8) return
+    setDesktopViewerStarting(true); setDesktopNotice('正在建立 OpenP2P 隧道并等待受控端批准…')
+    try { const result=await StartDesktopViewer(desktopPeerID,desktopPairCode);setDesktopViewer(result);setDesktopFrame(null);setDesktopNotice('受控端已批准，正在接收屏幕帧…') }
+    catch (error) { setDesktopNotice(error instanceof Error ? error.message : String(error)) }
+    finally { setDesktopViewerStarting(false);setDesktopPairCode('');await refresh() }
+  }
+  const stopDesktopViewer = async () => { try { await StopDesktopViewer();setDesktopViewer(null);setDesktopFrame(null);setDesktopNotice('桌面会话已结束') } catch(error){showNotice(String(error))} finally{await refresh()} }
+  const sendDesktopInput = (input: main.DesktopInput) => {
+    desktopInputQueue.current = desktopInputQueue.current.then(() => DesktopViewerCommand(input)).catch(error => { setDesktopNotice(String(error)) })
+  }
   const addPeer = async () => {
     const input = { id: '', ...device } as main.Peer
-    await run(async () => { await AddDevice(input); setModal(null); setDevice({ name: '', nodeName: '', protocol: 'tcp', host: '127.0.0.1', port: 3389, localPort: 13389 }) }, '设备已添加')
+    await run(async () => { const next = await AddDevice(input); if (input.port === 32189) { const saved = next.settings.peers.find(peer => peer.nodeName === input.nodeName && peer.port === 32189); if (saved) setDesktopPeerID(saved.id); setPage('desktop') }; setModal(null); setDevice({ name: '', nodeName: '', protocol: 'tcp', host: '127.0.0.1', port: 3389, localPort: 13389 }) }, '设备已添加')
   }
 
   const nav = [
     { id: 'home' as const, title: '概览', icon: 'home' },
     { id: 'devices' as const, title: '设备管理', icon: 'devices', count: peerList.length },
+    { id: 'desktop' as const, title: '远程桌面', icon: 'monitor' },
     { id: 'files' as const, title: '文件传输', icon: 'file' },
     { id: 'sessions' as const, title: '连接记录', icon: 'history', soon: true },
   ]
@@ -163,7 +213,7 @@ function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumbs"><span>工作台</span><span className="crumb-divider">/</span><strong>{page === 'home' ? '概览' : page === 'devices' ? '设备管理' : page === 'settings' ? '设置' : page === 'files' ? '文件传输' : '连接记录'}</strong></div><div className="topbar-right"><span className="encryption-label"><Icon name="shield" size={15} />端到端加密通道</span><span className="topbar-divider" /><button className="icon-button" aria-label="刷新" onClick={() => void refresh()}><Icon name="refresh" /></button><div className="account-avatar small">B</div></div></header>
+        <header className="topbar"><div className="breadcrumbs"><span>工作台</span><span className="crumb-divider">/</span><strong>{page === 'home' ? '概览' : page === 'devices' ? '设备管理' : page === 'desktop' ? '远程桌面' : page === 'settings' ? '设置' : page === 'files' ? '文件传输' : '连接记录'}</strong></div><div className="topbar-right"><span className="encryption-label"><Icon name="shield" size={15} />端到端加密通道</span><span className="topbar-divider" /><button className="icon-button" aria-label="刷新" onClick={() => void refresh()}><Icon name="refresh" /></button><div className="account-avatar small">B</div></div></header>
         <div className="content-scroll"><div className="page-content">
           {page === 'home' && <>
             <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line" />REMOTE WORKSPACE</div><h1>远程协作，<span>轻松开始。</span></h1><p className="page-lead">安全连接你的设备与团队，让每一次远程协助都简单直观。</p></div><button className="primary-button" onClick={() => { setDevice({ name: '', nodeName: '', protocol: 'tcp', host: '127.0.0.1', port: 3389, localPort: 13389 }); setModal('add') }}><Icon name="plus" />添加设备</button></section>
@@ -177,6 +227,8 @@ function App() {
             {!state?.hasToken && <div className="setup-banner"><div className="setup-icon"><Icon name="shield" /></div><div><strong>配置 OpenP2P 网络</strong><p>填写 OpenP2P 控制台访问令牌后，即可使用设备互联与端口转发。</p></div><button onClick={() => setModal('settings')}>开始配置<Icon name="arrow" size={15}/></button></div>}
           </>}
 
+          {page === 'desktop' && <DesktopPage state={state} peers={peerList} pairRequests={pairRequests} dismissedPairIDs={dismissedPairIDs.current} viewer={desktopViewer} frame={desktopFrame} code={desktopPairCode} notice={desktopNotice} busy={desktopViewerStarting} hostStarting={desktopHostStarting} peerId={desktopPeerID} onCode={setDesktopPairCode} onToggleHost={() => void toggleDesktopHost()} onCancelHostStart={() => void CancelDesktopHostStart()} onRenewCode={() => void RenewDesktopPairingCode().then(refresh).catch(error => showNotice(String(error)))} onApprove={approveDesktop} onSelectPeer={setDesktopPeerID} onAddPeer={() => { setDevice({ name: '受控电脑', nodeName: '', protocol: 'tcp', host: '127.0.0.1', port: 32189, localPort: 42189 }); setModal('add') }} onStartViewer={() => void startDesktopViewer()} onCancelViewer={() => void CancelDesktopViewerStart()} onStopViewer={() => void stopDesktopViewer()} onInput={sendDesktopInput} />}
+
           {page === 'devices' && <><section className="page-title-row"><div><div className="eyebrow"><span className="eyebrow-line" />YOUR WORKSPACE</div><h1>设备管理</h1><p className="page-lead">管理远端服务配置，快速发起安全的 P2P 连接。</p></div><button className="primary-button" onClick={() => setModal('add')}><Icon name="plus"/>添加设备</button></section><section className="device-toolbar"><div className="search-box"><Icon name="search" size={17}/><input aria-label="搜索设备" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索设备名称或节点…"/></div><span className="device-total">{peerList.length} 台设备</span></section><DeviceList peers={filteredPeers} activeTunnel={state?.tunnel} onConnect={connect} onDelete={id => void run(() => DeletePeer(id), '设备已删除')} busy={busy} onAdd={() => setModal('add')} emptyText={query ? '没有匹配的设备，请尝试其他搜索词。' : '还没有保存的设备。添加你的第一台远程设备，即可开始连接。'} /></>}
 
           {page === 'settings' && <><section className="page-title-row"><div><div className="eyebrow"><span className="eyebrow-line"/>PREFERENCES</div><h1>设置</h1><p className="page-lead">管理网络身份、OpenP2P 客户端与应用偏好。</p></div></section><div className="settings-page-card"><div className="settings-page-icon"><Icon name="shield" size={22}/></div><div className="settings-page-copy"><h3>OpenP2P 网络与隐私</h3><p>访问凭证加密存储于本机系统账户；本机节点默认不共享转发带宽。</p><div className="settings-page-summary"><span>本机节点</span><code>{state?.settings.nodeName}</code><span>客户端</span><code>{state?.openP2pInstalled ? `${state.openP2pVersion} · 已安装` : '尚未安装'}</code></div></div><button className="secondary-button" onClick={() => setModal('settings')}>编辑设置</button></div><div className="settings-page-card"><div className="settings-page-icon green"><Icon name="monitor" size={22}/></div><div className="settings-page-copy"><h3>本机受控服务</h3><p>启动本机 OpenP2P 节点，供控制台内已授权的设备访问本地服务。</p><div className="host-state"><span className={`status-orb ${state?.host?.running ? 'online' : ''}`}/>{state?.host?.running ? `在线 · 节点 ${state.host.peerNode}` : '当前未启动'}</div></div><button className={state?.host?.running ? 'secondary-button danger' : 'secondary-button'} onClick={() => void run(() => state?.host?.running ? StopHost() : StartHost(), state?.host?.running ? '本机节点已停止' : '本机节点已启动')}>{state?.host?.running ? '停止节点' : '启动本机节点'}</button></div><div className="settings-page-card"><div className="settings-page-icon blue"><Icon name="keyboard" size={22}/></div><div className="settings-page-copy"><h3>连接能力</h3><p>TCP / UDP 端口转发 · Windows 远程桌面快捷启动 · 设备清单本地保存</p></div></div></>}
@@ -189,8 +241,10 @@ function App() {
       </main>
 
       {notice && <div role="status" className="toast"><span className="toast-mark">i</span>{notice}<button onClick={() => setNotice('')} aria-label="关闭通知"><Icon name="close" size={16}/></button></div>}
+      {page !== 'desktop' && desktopHostStarting && <div className="desktop-pending-action" role="status"><span>正在等待 OpenP2P 节点就绪…</span><button className="secondary-button danger" onClick={() => void CancelDesktopHostStart()}>取消启动</button></div>}
+      {page !== 'desktop' && desktopViewerStarting && <div className="desktop-pending-action" role="status"><span>{desktopNotice}</span><button className="secondary-button danger" onClick={() => void CancelDesktopViewerStart()}>取消桌面请求</button></div>}
       {modal === 'settings' && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setModal(null) }}><section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div className="modal-heading"><div className="modal-icon"><Icon name="shield"/></div><div><h2 id="settings-title">网络设置</h2><p>配置本机身份与 OpenP2P 网络凭证</p></div><button className="icon-button" aria-label="关闭" onClick={() => setModal(null)}><Icon name="close"/></button></div><div className="modal-body"><label className="field-label" htmlFor="node-name">本机节点名称</label><input id="node-name" className="field-input" value={draft.nodeName} onChange={e => setDraft(prev => ({ ...prev, nodeName: e.target.value }))} placeholder="baka-node-workstation"/><span className="field-help">8–31 位，仅限小写英文字母、数字与连字符。</span><label className="field-label" htmlFor="token">OpenP2P Token</label><input id="token" className="field-input" type="password" value={draft.token} onChange={e => setDraft(prev => ({ ...prev, token: e.target.value }))} placeholder={state?.hasToken ? '已配置，留空以保持不变' : '从 console.openp2p.cn 获取'}/><span className="field-help">数字令牌由系统加密后保存在当前账户；不会显示或写入应用日志。</span><label className="field-label">OpenP2P 客户端</label><div className="client-picker"><div><strong>{state?.openP2pInstalled ? '客户端已就绪' : '尚未检测到客户端'}</strong><span>{draft.openP2pPath || '安装官方 Windows x64 版本，或选择已有可执行文件。'}</span></div><button className="secondary-button compact" onClick={() => void installOpenP2P()} disabled={busy}>{busy ? '处理中…' : '官方安装'}</button><button className="secondary-button compact" onClick={() => void pickOpenP2P()}>选择文件</button></div><label className="toggle-row"><span><strong>开机时启动</strong><small>让 Baka Remote 随 Windows 登录启动</small></span><input type="checkbox" checked={draft.startOnBoot} onChange={e => setDraft(prev => ({ ...prev, startOnBoot: e.target.checked }))}/><i className="switch"/></label></div><div className="modal-footer"><button className="secondary-button" onClick={() => setModal(null)}>取消</button><button className="primary-button" onClick={() => void saveSettings()} disabled={busy}>{busy ? '保存中…' : '保存设置'}</button></div></section></div>}
-      {modal === 'add' && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setModal(null) }}><section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="add-title"><div className="modal-heading"><div className="modal-icon violet"><Icon name="devices"/></div><div><h2 id="add-title">添加远程设备</h2><p>创建已授权节点的服务端口映射配置</p></div><button className="icon-button" aria-label="关闭" onClick={() => setModal(null)}><Icon name="close"/></button></div><div className="modal-body"><div className="field-row"><div><label className="field-label" htmlFor="device-name">设备备注</label><input id="device-name" className="field-input" value={device.name} onChange={e => setDevice(v => ({ ...v, name: e.target.value }))} placeholder="例如：办公室电脑"/></div><div><label className="field-label" htmlFor="device-node">OpenP2P 节点名</label><input id="device-node" className="field-input" value={device.nodeName} onChange={e => setDevice(v => ({ ...v, nodeName: e.target.value }))} placeholder="8–31 位节点名称"/></div></div><div className="field-row"><div><label className="field-label" htmlFor="service">远程服务</label><select id="service" className="field-input" value={device.port === 3389 || device.port === 22 || device.port === 5900 ? `${device.protocol}:${device.port}` : `custom:${device.protocol}`} onChange={e => { if (e.target.value.startsWith('custom:')) { setDevice(v => ({ ...v, protocol: e.target.value.split(':')[1], port: 0 })); return }; const [protocol, port] = e.target.value.split(':'); setDevice(v => ({ ...v, protocol, port: Number(port), localPort: protocol === 'tcp' && Number(port) === 3389 ? 13389 : Number(port) === 22 ? 10022 : v.localPort })) }}><option value="tcp:3389">Windows 远程桌面 (TCP 3389)</option><option value="tcp:22">SSH (TCP 22)</option><option value="tcp:5900">VNC (TCP 5900)</option><option value="custom:tcp">自定义 TCP 服务…</option></select></div><div><label className="field-label" htmlFor="protocol">传输协议</label><select id="protocol" className="field-input" value={device.protocol} onChange={e => setDevice(v => ({ ...v, protocol: e.target.value }))}><option value="tcp">TCP</option></select></div></div><div className="field-row"><div><label className="field-label" htmlFor="target-host">目标主机地址</label><input id="target-host" className="field-input" value={device.host} onChange={e => setDevice(v => ({ ...v, host: e.target.value }))} placeholder="127.0.0.1"/></div><div><label className="field-label" htmlFor="target-port">远程端口</label><input id="target-port" className="field-input" type="number" min="1" max="65535" value={device.port} onChange={e => setDevice(v => ({ ...v, port: Number(e.target.value) }))}/></div></div><div><label className="field-label" htmlFor="local-port">本地监听端口</label><input id="local-port" className="field-input" type="number" min="1024" max="65535" value={device.localPort} onChange={e => setDevice(v => ({ ...v, localPort: Number(e.target.value) }))}/><span className="field-help">连接后可在本机通过 127.0.0.1:{device.localPort || '—'} 访问映射服务。</span></div><div className="consent-note"><Icon name="shield" size={16}/>TCP 映射仅监听本机回环地址，不对局域网暴露。</div></div><div className="modal-footer"><button className="secondary-button" onClick={() => setModal(null)}>取消</button><button className="primary-button" onClick={() => void addPeer()} disabled={busy}>{busy ? '保存中…' : '保存设备'}</button></div></section></div>}
+      {modal === 'add' && <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setModal(null) }}><section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="add-title"><div className="modal-heading"><div className="modal-icon violet"><Icon name="devices"/></div><div><h2 id="add-title">添加远程设备</h2><p>创建已授权节点的服务端口映射配置</p></div><button className="icon-button" aria-label="关闭" onClick={() => setModal(null)}><Icon name="close"/></button></div><div className="modal-body"><div className="field-row"><div><label className="field-label" htmlFor="device-name">设备备注</label><input id="device-name" className="field-input" value={device.name} onChange={e => setDevice(v => ({ ...v, name: e.target.value }))} placeholder="例如：办公室电脑"/></div><div><label className="field-label" htmlFor="device-node">OpenP2P 节点名</label><input id="device-node" className="field-input" value={device.nodeName} onChange={e => setDevice(v => ({ ...v, nodeName: e.target.value }))} placeholder="8–31 位节点名称"/></div></div><div className="field-row"><div><label className="field-label" htmlFor="service">远程服务</label><select id="service" className="field-input" value={device.port === 3389 || device.port === 22 || device.port === 5900 || device.port === 32189 ? `${device.protocol}:${device.port}` : `custom:${device.protocol}`} onChange={e => { if (e.target.value.startsWith('custom:')) { setDevice(v => ({ ...v, protocol: e.target.value.split(':')[1], port: 0 })); return }; const [protocol, portValue] = e.target.value.split(':'); const port = Number(portValue); setDevice(v => ({ ...v, protocol, port, localPort: port === 3389 ? 13389 : port === 22 ? 10022 : port === 32189 ? 42189 : v.localPort })) }}><option value="tcp:3389">Windows 远程桌面 (TCP 3389)</option><option value="tcp:22">SSH (TCP 22)</option><option value="tcp:5900">VNC (TCP 5900)</option><option value="tcp:32189">Baka 内置桌面 (TCP 32189)</option><option value="custom:tcp">自定义 TCP 服务…</option></select></div><div><label className="field-label" htmlFor="protocol">传输协议</label><select id="protocol" className="field-input" value={device.protocol} onChange={e => setDevice(v => ({ ...v, protocol: e.target.value }))}><option value="tcp">TCP</option></select></div></div><div className="field-row"><div><label className="field-label" htmlFor="target-host">目标主机地址</label><input id="target-host" className="field-input" value={device.host} onChange={e => setDevice(v => ({ ...v, host: e.target.value }))} placeholder="127.0.0.1"/></div><div><label className="field-label" htmlFor="target-port">远程端口</label><input id="target-port" className="field-input" type="number" min="1" max="65535" value={device.port} onChange={e => setDevice(v => ({ ...v, port: Number(e.target.value) }))}/></div></div><div><label className="field-label" htmlFor="local-port">本地监听端口</label><input id="local-port" className="field-input" type="number" min="1024" max="65535" value={device.localPort} onChange={e => setDevice(v => ({ ...v, localPort: Number(e.target.value) }))}/><span className="field-help">连接后可在本机通过 127.0.0.1:{device.localPort || '—'} 访问映射服务。</span></div><div className="consent-note"><Icon name="shield" size={16}/>TCP 映射仅监听本机回环地址，不对局域网暴露。</div></div><div className="modal-footer"><button className="secondary-button" onClick={() => setModal(null)}>取消</button><button className="primary-button" onClick={() => void addPeer()} disabled={busy}>{busy ? '保存中…' : '保存设备'}</button></div></section></div>}
       {loading && <div className="loading-shade"><div className="loading-spinner"/><span>正在初始化安全工作区</span></div>}
     </div>
   )
@@ -198,7 +252,7 @@ function App() {
 
 function DeviceList({ peers, activeTunnel, onConnect, onDelete, busy, onAdd, emptyText }: { peers: main.Peer[]; activeTunnel?: main.TunnelStatus; onConnect: (peer: main.Peer) => void; onDelete: (id: string) => void; busy: boolean; onAdd: () => void; emptyText: string }) {
   if (!peers.length) return <div className="empty-state"><div className="empty-illustration"><div className="empty-orbit orbit-a"/><div className="empty-orbit orbit-b"/><div className="empty-computer"><Icon name="monitor" size={28}/></div><span className="empty-spark spark-a"/><span className="empty-spark spark-b"/></div><h3>这里还没有设备</h3><p>{emptyText}</p><button className="secondary-button" onClick={onAdd}><Icon name="plus" size={16}/>添加第一台设备</button></div>
-  return <div className="device-list">{peers.map((peer, index) => { const running = Boolean(activeTunnel?.running && activeTunnel.peerNode === peer.nodeName); const connected = Boolean(running && activeTunnel?.connected); return <article key={peer.id} className={`device-row ${connected ? 'is-connected' : ''}`}><div className={`device-avatar avatar-${index % 4}`}><Icon name="monitor" size={21}/><i className={connected ? 'online-dot' : ''}/></div><div className="device-info"><strong>{peer.name}</strong><span><code>{peer.nodeName}</code><i>·</i>{peer.protocol.toUpperCase()} {peer.port}</span></div><div className="device-meta"><span className="device-kind">{peer.port === 3389 ? '远程桌面' : peer.port === 22 ? 'SSH 服务' : 'TCP 服务'}</span><span className="device-local">127.0.0.1:{peer.localPort}</span></div><div className="device-connection"><span className={`device-state ${connected ? 'connected' : ''}`}><i/>{connected ? '已连接' : running ? '正在拨号' : '已保存'}</span></div><button className={`connect-button ${connected ? 'connected' : ''}`} disabled={busy || running} onClick={() => onConnect(peer)}>{connected ? '已连接' : running ? '连接中' : '连接'}{!running && <Icon name="arrow" size={14}/>}</button><button className="icon-button row-more" aria-label={`删除 ${peer.name}`} title="删除设备" onClick={() => onDelete(peer.id)}><Icon name="dots"/></button></article> })}</div>
+   return <div className="device-list">{peers.map((peer, index) => { const running = Boolean(activeTunnel?.running && activeTunnel.peerNode === peer.nodeName); const connected = Boolean(running && activeTunnel?.connected); return <article key={peer.id} className={`device-row ${connected ? 'is-connected' : ''}`}><div className={`device-avatar avatar-${index % 4}`}><Icon name="monitor" size={21}/><i className={connected ? 'online-dot' : ''}/></div><div className="device-info"><strong>{peer.name}</strong><span><code>{peer.nodeName}</code><i>·</i>{peer.protocol.toUpperCase()} {peer.port}</span></div><div className="device-meta"><span className="device-kind">{peer.port === 32189 ? '内置桌面' : peer.port === 3389 ? '远程桌面' : peer.port === 22 ? 'SSH 服务' : 'TCP 服务'}</span><span className="device-local">127.0.0.1:{peer.localPort}</span></div><div className="device-connection"><span className={`device-state ${connected ? 'connected' : ''}`}><i/>{connected ? '已连接' : running ? '正在拨号' : '已保存'}</span></div><button className={`connect-button ${connected ? 'connected' : ''}`} disabled={busy || running} onClick={() => onConnect(peer)}>{connected ? '已连接' : running ? '连接中' : '连接'}{!running && <Icon name="arrow" size={14}/>}</button><button className="icon-button row-more" aria-label={`删除 ${peer.name}`} title="删除设备" onClick={() => onDelete(peer.id)}><Icon name="dots"/></button></article> })}</div>
 }
 
 export default App

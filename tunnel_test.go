@@ -108,6 +108,23 @@ func TestOpenP2PLogRedactsToken(t *testing.T) {
 	}
 }
 
+func TestOpenP2PListenLogMarksTunnelConnected(t *testing.T) {
+	manager := NewTunnelManager()
+	manager.status = TunnelStatus{Running: true, Protocol: "tcp"}
+	manager.listenMarker = "listen on port tcp:42189 start"
+	manager.appendLogLocked("LISTEN ON PORT TCP:42189 START")
+	if !manager.Status().Connected {
+		t.Fatal("OpenP2P listen marker did not mark the TCP mapping ready")
+	}
+
+	host := NewTunnelManager()
+	host.status = TunnelStatus{Running: true, Protocol: "p2p"}
+	host.appendLogLocked("login ok")
+	if !host.Status().Connected {
+		t.Fatal("OpenP2P login marker did not mark the host node ready")
+	}
+}
+
 func TestValidOpenP2PReleaseTag(t *testing.T) {
 	for _, tag := range []string{"v3.25.11", "4.0.0-rc1", "v1.2.3_build"} {
 		if !validReleaseTag(tag) {

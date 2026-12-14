@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,18 +12,26 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 type App struct {
-	ctx            context.Context
-	mu             sync.Mutex
-	opMu           sync.Mutex
-	transferMu     sync.Mutex
-	transferCancel context.CancelFunc
-	settings       Settings
-	manager        *TunnelManager
-	host           *TunnelManager
-	startupNotice  string
+	ctx                    context.Context
+	mu                     sync.Mutex
+	opMu                   sync.Mutex
+	transferMu             sync.Mutex
+	transferCancel         context.CancelFunc
+	hostStartCancel        context.CancelFunc
+	hostStartDone          chan struct{}
+	settings               Settings
+	manager                *TunnelManager
+	host                   *TunnelManager
+	startupNotice          string
+	desktopAgent           *DesktopAgent
+	desktopController      *DesktopController
+	desktopHostWatchCancel context.CancelFunc
+	desktopHostWatchDone   chan struct{}
 }
 
 type Settings struct {
@@ -44,20 +53,25 @@ type Peer struct {
 }
 
 type AppState struct {
-	Settings         Settings      `json:"settings"`
-	HasToken         bool          `json:"hasToken"`
-	OpenP2PInstalled bool          `json:"openP2pInstalled"`
-	OpenP2PVersion   string        `json:"openP2pVersion"`
-	Tunnel           *TunnelStatus `json:"tunnel,omitempty"`
-	Host             *TunnelStatus `json:"host,omitempty"`
-	Platform         string        `json:"platform"`
-	StartupNotice    string        `json:"startupNotice,omitempty"`
+	Settings         Settings           `json:"settings"`
+	HasToken         bool               `json:"hasToken"`
+	OpenP2PInstalled bool               `json:"openP2pInstalled"`
+	OpenP2PVersion   string             `json:"openP2pVersion"`
+	Tunnel           *TunnelStatus      `json:"tunnel,omitempty"`
+	Host             *TunnelStatus      `json:"host,omitempty"`
+	Platform         string             `json:"platform"`
+	StartupNotice    string             `json:"startupNotice,omitempty"`
+	DesktopHost      DesktopHostState   `json:"desktopHost"`
+	DesktopViewer    DesktopViewerState `json:"desktopViewer"`
 }
 
-func NewApp() *App { return &App{manager: NewTunnelManager(), host: NewTunnelManager()} }
+func NewApp() *App {
+	return &App{manager: NewTunnelManager(), host: NewTunnelManager(), desktopAgent: NewDesktopAgent(), desktopController: NewDesktopController()}
+}
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.desktopAgent.onPending = nil
 	cleanupStaleWorkDirs()
 	settings, err := loadSettings()
 	if err == nil {
@@ -89,6 +103,10 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(context.Context) {
+	a.cancelDesktopHostStart()
+	if a.desktopController != nil {
+		a.desktopController.CancelStart()
+	}
 	a.transferMu.Lock()
 	if a.transferCancel != nil {
 		a.transferCancel()
@@ -96,6 +114,13 @@ func (a *App) shutdown(context.Context) {
 	a.transferMu.Unlock()
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+	if a.desktopController != nil {
+		a.desktopController.Stop()
+	}
+	a.stopDesktopHostMonitor()
+	if a.desktopAgent != nil {
+		a.desktopAgent.Stop()
+	}
 	_, _ = a.manager.Stop()
 	_, _ = a.host.Stop()
 }
@@ -115,7 +140,7 @@ func (a *App) State() AppState {
 	}
 	hasToken := strings.TrimSpace(settings.Token) != ""
 	settings.Token = ""
-	return AppState{Settings: settings, HasToken: hasToken, OpenP2PInstalled: installed, OpenP2PVersion: version, Tunnel: a.manager.Status(), Host: a.host.Status(), Platform: runtime.GOOS, StartupNotice: a.startupNotice}
+	return AppState{Settings: settings, HasToken: hasToken, OpenP2PInstalled: installed, OpenP2PVersion: version, Tunnel: a.manager.Status(), Host: a.host.Status(), Platform: runtime.GOOS, StartupNotice: a.startupNotice, DesktopHost: a.desktopAgent.State(), DesktopViewer: a.desktopController.State()}
 }
 
 func (a *App) SaveSettings(input Settings) (AppState, error) {
@@ -184,11 +209,12 @@ func (a *App) InstallOpenP2P() (AppState, error) {
 func (a *App) StartRemote(input ConnectRequest) (TunnelStatus, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
-	if a.host.Status().Running {
+	if a.host.Status().Running || a.desktopAgent.State().Running || a.desktopController.State().Running {
 		return *a.manager.Status(), errors.New("请先停止本机节点，再启动远程连接")
 	}
 	a.mu.Lock()
 	settings := a.settings
+	settings.Peers = append([]Peer(nil), a.settings.Peers...)
 	a.mu.Unlock()
 	if strings.TrimSpace(settings.Token) == "" {
 		return *a.manager.Status(), errors.New("请先在设置中填写 OpenP2P Token")
@@ -205,19 +231,25 @@ func (a *App) Connect(input ConnectRequest) (TunnelStatus, error) { return a.Sta
 func (a *App) StopRemote() (TunnelStatus, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+	if a.desktopController.State().Running {
+		a.desktopController.Stop()
+	}
 	return a.manager.Stop()
 }
 
 func (a *App) Disconnect() (TunnelStatus, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+	if a.desktopController.State().Running {
+		a.desktopController.Stop()
+	}
 	return a.manager.Stop()
 }
 
 func (a *App) StartHost() (TunnelStatus, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
-	if a.manager.Status().Running {
+	if a.manager.Status().Running || a.desktopAgent.State().Running {
 		return *a.host.Status(), errors.New("请先断开远程连接，再启动本机节点")
 	}
 	a.mu.Lock()
@@ -235,7 +267,219 @@ func (a *App) StartHost() (TunnelStatus, error) {
 func (a *App) StopHost() (TunnelStatus, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
-	return a.host.Stop()
+	a.stopDesktopHostMonitor()
+	wasDesktopRunning := a.desktopAgent.State().Running
+	if wasDesktopRunning {
+		a.desktopAgent.Stop()
+	}
+	status, err := a.host.Stop()
+	if wasDesktopRunning && a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, "desktop:host-disconnected", "本机受控服务已关闭")
+	}
+	return status, err
+}
+
+func (a *App) StartDesktopHost() (DesktopHostState, error) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	if !desktopSupported() {
+		return DesktopHostState{}, errors.New("内置桌面服务目前支持 Windows")
+	}
+	a.mu.Lock()
+	settings := a.settings
+	a.mu.Unlock()
+	if strings.TrimSpace(settings.Token) == "" {
+		return DesktopHostState{}, errors.New("请先设置 OpenP2P Token")
+	}
+	if settings.OpenP2PPath == "" || !fileExists(settings.OpenP2PPath) {
+		return DesktopHostState{}, errors.New("请先安装 OpenP2P 客户端")
+	}
+	if a.manager.Status().Running || a.desktopController.State().Running {
+		return DesktopHostState{}, errors.New("当前有活动的出站会话，请先断开")
+	}
+	if a.host.Status().Running {
+		return DesktopHostState{}, errors.New("本机 OpenP2P 节点已经运行，请先停止后再开启桌面服务")
+	}
+	if a.desktopAgent.State().Running {
+		return DesktopHostState{}, errors.New("本机桌面服务已在运行")
+	}
+	startCtx, cancel := context.WithCancel(a.ctx)
+	startDone := make(chan struct{})
+	a.mu.Lock()
+	if a.hostStartCancel != nil {
+		a.mu.Unlock()
+		cancel()
+		return DesktopHostState{}, errors.New("本机桌面节点正在启动")
+	}
+	a.hostStartCancel = cancel
+	a.hostStartDone = startDone
+	a.mu.Unlock()
+	defer func() {
+		cancel()
+		a.mu.Lock()
+		if a.hostStartDone == startDone {
+			a.hostStartCancel = nil
+			a.hostStartDone = nil
+			close(startDone)
+		}
+		a.mu.Unlock()
+	}()
+	if _, err := a.host.StartHost(settings.OpenP2PPath, settings.Token, settings.NodeName); err != nil {
+		return DesktopHostState{}, err
+	}
+	if err := a.host.WaitConnected(startCtx, 30*time.Second); err != nil {
+		_, _ = a.host.Stop()
+		return DesktopHostState{}, fmt.Errorf("启动 OpenP2P 桌面受控节点失败：%w", err)
+	}
+	if err := startCtx.Err(); err != nil {
+		_, _ = a.host.Stop()
+		return DesktopHostState{}, err
+	}
+	status, err := a.desktopAgent.Start(a.ctx)
+	if err != nil {
+		_, _ = a.host.Stop()
+		return DesktopHostState{}, err
+	}
+	a.mu.Lock()
+	if err := startCtx.Err(); err != nil || a.hostStartDone != startDone {
+		a.mu.Unlock()
+		a.desktopAgent.Stop()
+		_, _ = a.host.Stop()
+		if err == nil {
+			err = errors.New("桌面服务启动已取消")
+		}
+		return DesktopHostState{}, err
+	}
+	a.hostStartCancel = nil
+	a.hostStartDone = nil
+	close(startDone)
+	a.mu.Unlock()
+	a.startDesktopHostMonitor()
+	return status, nil
+}
+
+func (a *App) CancelDesktopHostStart() { a.cancelDesktopHostStart() }
+
+func (a *App) cancelDesktopHostStart() {
+	a.mu.Lock()
+	cancel, done := a.hostStartCancel, a.hostStartDone
+	if cancel != nil {
+		cancel()
+	}
+	a.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func (a *App) StopDesktopHost() (DesktopHostState, error) {
+	a.cancelDesktopHostStart()
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	a.stopDesktopHostMonitor()
+	wasDesktopRunning := a.desktopAgent.State().Running
+	a.desktopAgent.Stop()
+	_, err := a.host.Stop()
+	if wasDesktopRunning && a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, "desktop:host-disconnected", "本机受控服务已关闭")
+	}
+	return a.desktopAgent.State(), err
+}
+
+func (a *App) ApproveDesktopPairing(id string, approved bool) error {
+	err := a.desktopAgent.Approve(id, approved)
+	if err == nil && a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, "desktop:pair-resolved", id)
+	}
+	return err
+}
+
+func (a *App) RenewDesktopPairingCode() (DesktopHostState, error) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	return a.desktopAgent.RenewPairingCode()
+}
+
+func (a *App) startDesktopHostMonitor() {
+	a.stopDesktopHostMonitor()
+	if a.ctx == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	done := a.host.Done()
+	watchDone := make(chan struct{})
+	a.desktopHostWatchCancel = cancel
+	a.desktopHostWatchDone = watchDone
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+		}
+		if ctx.Err() != nil || a.host.Done() != done || a.host.Status().Running {
+			return
+		}
+		a.desktopAgent.Stop()
+		if a.ctx != nil {
+			wailsruntime.EventsEmit(a.ctx, "desktop:host-disconnected", "OpenP2P 主机节点已退出，本机桌面服务已关闭")
+		}
+	}()
+}
+
+func (a *App) stopDesktopHostMonitor() {
+	if a.desktopHostWatchCancel != nil {
+		a.desktopHostWatchCancel()
+		a.desktopHostWatchCancel = nil
+	}
+	if a.desktopHostWatchDone != nil {
+		<-a.desktopHostWatchDone
+		a.desktopHostWatchDone = nil
+	}
+}
+
+func (a *App) StartDesktopViewer(peerID, accessCode string) (DesktopViewerState, error) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	if !desktopSupported() {
+		return DesktopViewerState{}, errors.New("内置桌面控制端目前支持 Windows")
+	}
+	if a.manager.Status().Running || a.host.Status().Running || a.desktopAgent.State().Running {
+		return DesktopViewerState{}, errors.New("当前有其他 OpenP2P 会话，请先结束后再开始桌面控制")
+	}
+	a.mu.Lock()
+	settings := a.settings
+	settings.Peers = append([]Peer(nil), a.settings.Peers...)
+	a.mu.Unlock()
+	var peer *Peer
+	for i := range settings.Peers {
+		if settings.Peers[i].ID == peerID {
+			peer = &settings.Peers[i]
+			break
+		}
+	}
+	if peer == nil || peer.Protocol != "tcp" || peer.Port != desktopAgentPort {
+		return DesktopViewerState{}, errors.New("请选择服务端口为 32189 的内置桌面设备")
+	}
+	if peer.Host != "127.0.0.1" && peer.Host != "localhost" {
+		return DesktopViewerState{}, errors.New("内置桌面服务目标地址必须为远端本机回环地址")
+	}
+	if settings.Token == "" || settings.OpenP2PPath == "" {
+		return DesktopViewerState{}, errors.New("请先配置并安装 OpenP2P")
+	}
+	return a.desktopController.Start(a.ctx, a.manager, settings.OpenP2PPath, settings.Token, settings.NodeName, *peer, accessCode)
+}
+
+func (a *App) DesktopViewerCommand(input DesktopInput) error { return a.desktopController.Send(input) }
+func (a *App) StopDesktopViewer() DesktopViewerState {
+	a.desktopController.CancelStart()
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	return a.desktopController.Stop()
+}
+
+func (a *App) CancelDesktopViewerStart() DesktopViewerState {
+	return a.desktopController.CancelStart()
 }
 
 func (a *App) SavePeer(peer Peer) (AppState, error) {
@@ -333,7 +577,7 @@ func (a *App) PickTransferSavePath(remotePath string) (string, error) {
 func (a *App) TransferFile(request TransferRequest) (TransferResult, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
-	if a.manager.Status().Running || a.host.Status().Running {
+	if a.manager.Status().Running || a.host.Status().Running || a.desktopAgent.State().Running || a.desktopController.State().Running {
 		return TransferResult{}, errors.New("请先断开当前远程连接或停止本机节点，再使用 SFTP")
 	}
 	a.mu.Lock()

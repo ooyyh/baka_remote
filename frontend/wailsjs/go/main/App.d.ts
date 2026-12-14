@@ -4,11 +4,19 @@ import {main} from '../models';
 
 export function AddDevice(arg1:main.Peer):Promise<main.AppState>;
 
+export function ApproveDesktopPairing(arg1:string,arg2:boolean):Promise<void>;
+
+export function CancelDesktopHostStart():Promise<void>;
+
+export function CancelDesktopViewerStart():Promise<main.DesktopViewerState>;
+
 export function CancelTransfer():Promise<void>;
 
 export function Connect(arg1:main.ConnectRequest):Promise<main.TunnelStatus>;
 
 export function DeletePeer(arg1:string):Promise<main.AppState>;
+
+export function DesktopViewerCommand(arg1:main.DesktopInput):Promise<void>;
 
 export function Disconnect():Promise<main.TunnelStatus>;
 
@@ -24,15 +32,25 @@ export function PickTransferFile():Promise<string>;
 
 export function PickTransferSavePath(arg1:string):Promise<string>;
 
+export function RenewDesktopPairingCode():Promise<main.DesktopHostState>;
+
 export function SavePeer(arg1:main.Peer):Promise<main.AppState>;
 
 export function SaveSettings(arg1:main.Settings):Promise<main.AppState>;
+
+export function StartDesktopHost():Promise<main.DesktopHostState>;
+
+export function StartDesktopViewer(arg1:string,arg2:string):Promise<main.DesktopViewerState>;
 
 export function StartHost():Promise<main.TunnelStatus>;
 
 export function StartRemote(arg1:main.ConnectRequest):Promise<main.TunnelStatus>;
 
 export function State():Promise<main.AppState>;
+
+export function StopDesktopHost():Promise<main.DesktopHostState>;
+
+export function StopDesktopViewer():Promise<main.DesktopViewerState>;
 
 export function StopHost():Promise<main.TunnelStatus>;
 

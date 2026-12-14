@@ -6,6 +6,18 @@ export function AddDevice(arg1) {
   return window['go']['main']['App']['AddDevice'](arg1);
 }
 
+export function ApproveDesktopPairing(arg1, arg2) {
+  return window['go']['main']['App']['ApproveDesktopPairing'](arg1, arg2);
+}
+
+export function CancelDesktopHostStart() {
+  return window['go']['main']['App']['CancelDesktopHostStart']();
+}
+
+export function CancelDesktopViewerStart() {
+  return window['go']['main']['App']['CancelDesktopViewerStart']();
+}
+
 export function CancelTransfer() {
   return window['go']['main']['App']['CancelTransfer']();
 }
@@ -16,6 +28,10 @@ export function Connect(arg1) {
 
 export function DeletePeer(arg1) {
   return window['go']['main']['App']['DeletePeer'](arg1);
+}
+
+export function DesktopViewerCommand(arg1) {
+  return window['go']['main']['App']['DesktopViewerCommand'](arg1);
 }
 
 export function Disconnect() {
@@ -46,12 +62,24 @@ export function PickTransferSavePath(arg1) {
   return window['go']['main']['App']['PickTransferSavePath'](arg1);
 }
 
+export function RenewDesktopPairingCode() {
+  return window['go']['main']['App']['RenewDesktopPairingCode']();
+}
+
 export function SavePeer(arg1) {
   return window['go']['main']['App']['SavePeer'](arg1);
 }
 
 export function SaveSettings(arg1) {
   return window['go']['main']['App']['SaveSettings'](arg1);
+}
+
+export function StartDesktopHost() {
+  return window['go']['main']['App']['StartDesktopHost']();
+}
+
+export function StartDesktopViewer(arg1, arg2) {
+  return window['go']['main']['App']['StartDesktopViewer'](arg1, arg2);
 }
 
 export function StartHost() {
@@ -64,6 +92,14 @@ export function StartRemote(arg1) {
 
 export function State() {
   return window['go']['main']['App']['State']();
+}
+
+export function StopDesktopHost() {
+  return window['go']['main']['App']['StopDesktopHost']();
+}
+
+export function StopDesktopViewer() {
+  return window['go']['main']['App']['StopDesktopViewer']();
 }
 
 export function StopHost() {
