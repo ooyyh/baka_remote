@@ -56,7 +56,7 @@ jobs:
 
       - name: Build Wails application
         shell: pwsh
-        run: wails build -clean -platform windows/amd64 -webview2 download
+        run: wails build -clean -platform windows/amd64 -webview2 download -trimpath
 
       - name: Package executable
         shell: pwsh

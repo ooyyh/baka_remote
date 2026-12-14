@@ -1,4 +1,5 @@
 build/bin
+build/github-actions
 node_modules
 frontend/dist
 *.log

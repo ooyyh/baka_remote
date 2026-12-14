@@ -4,8 +4,6 @@ import {main} from '../models';
 
 export function AddDevice(arg1:main.Peer):Promise<main.AppState>;
 
-export function ApproveDesktopPairing(arg1:string,arg2:boolean):Promise<void>;
-
 export function CancelDesktopHostStart():Promise<void>;
 
 export function CancelDesktopViewerStart():Promise<main.DesktopViewerState>;
@@ -24,15 +22,13 @@ export function GetState():Promise<main.AppState>;
 
 export function InstallOpenP2P():Promise<main.AppState>;
 
-export function OpenRDP():Promise<void>;
-
 export function PickOpenP2P():Promise<string>;
 
 export function PickTransferFile():Promise<string>;
 
 export function PickTransferSavePath(arg1:string):Promise<string>;
 
-export function RenewDesktopPairingCode():Promise<main.DesktopHostState>;
+export function RotateDesktopControlPassword():Promise<main.DesktopHostState>;
 
 export function SavePeer(arg1:main.Peer):Promise<main.AppState>;
 
@@ -40,7 +36,7 @@ export function SaveSettings(arg1:main.Settings):Promise<main.AppState>;
 
 export function StartDesktopHost():Promise<main.DesktopHostState>;
 
-export function StartDesktopViewer(arg1:string,arg2:string):Promise<main.DesktopViewerState>;
+export function StartDesktopViewerByCredentials(arg1:string,arg2:string):Promise<main.DesktopViewerState>;
 
 export function StartHost():Promise<main.TunnelStatus>;
 

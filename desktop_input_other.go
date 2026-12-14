@@ -6,5 +6,5 @@ import "errors"
 
 func desktopSupported() bool { return false }
 func applyDesktopInput(DesktopInput) error {
-	return errors.New("内置远程桌面键鼠控制目前支持 Windows")
+	return errors.New("内置远程控制键鼠操作目前支持 Windows")
 }

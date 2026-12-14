@@ -11,14 +11,14 @@ func TestValidateConnectRequest(t *testing.T) {
 		request ConnectRequest
 		wantErr bool
 	}{
-		{name: "valid RDP", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 3389, LocalPort: 13389}},
+		{name: "valid TCP mapping", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 8080, LocalPort: 18080}},
 		{name: "valid IPv6", request: ConnectRequest{PeerNode: "office-pc-01", Protocol: "tcp", TargetHost: "::1", TargetPort: 22, LocalPort: 10022}},
-		{name: "short node", request: ConnectRequest{PeerNode: "pc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 3389, LocalPort: 13389}, wantErr: true},
-		{name: "invalid node character", request: ConnectRequest{PeerNode: "office pc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 3389, LocalPort: 13389}, wantErr: true},
-		{name: "invalid protocol", request: ConnectRequest{PeerNode: "officepc1", Protocol: "icmp", TargetHost: "127.0.0.1", TargetPort: 3389, LocalPort: 13389}, wantErr: true},
-		{name: "invalid host", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "localhost/path", TargetPort: 3389, LocalPort: 13389}, wantErr: true},
-		{name: "invalid target port", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 65536, LocalPort: 13389}, wantErr: true},
-		{name: "privileged local port", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 3389, LocalPort: 338}, wantErr: true},
+		{name: "short node", request: ConnectRequest{PeerNode: "pc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 8080, LocalPort: 18080}, wantErr: true},
+		{name: "invalid node character", request: ConnectRequest{PeerNode: "office pc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 8080, LocalPort: 18080}, wantErr: true},
+		{name: "invalid protocol", request: ConnectRequest{PeerNode: "officepc1", Protocol: "icmp", TargetHost: "127.0.0.1", TargetPort: 8080, LocalPort: 18080}, wantErr: true},
+		{name: "invalid host", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "localhost/path", TargetPort: 8080, LocalPort: 18080}, wantErr: true},
+		{name: "invalid target port", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 65536, LocalPort: 18080}, wantErr: true},
+		{name: "privileged local port", request: ConnectRequest{PeerNode: "officepc1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: 8080, LocalPort: 338}, wantErr: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

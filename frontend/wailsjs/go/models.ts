@@ -26,28 +26,11 @@ export namespace main {
 	        this.connectedAt = source["connectedAt"];
 	    }
 	}
-	export class DesktopPending {
-	    id: string;
-	    remote: string;
-	    createdAt: string;
-
-	    static createFrom(source: any = {}) {
-	        return new DesktopPending(source);
-	    }
-
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.id = source["id"];
-	        this.remote = source["remote"];
-	        this.createdAt = source["createdAt"];
-	    }
-	}
 	export class DesktopHostState {
 	    running: boolean;
-	    accessCode: string;
-	    codeExpires: string;
+	    deviceCode: string;
+	    controlPassword: string;
 	    address: string;
-	    pending: DesktopPending[];
 
 	    static createFrom(source: any = {}) {
 	        return new DesktopHostState(source);
@@ -56,29 +39,10 @@ export namespace main {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.running = source["running"];
-	        this.accessCode = source["accessCode"];
-	        this.codeExpires = source["codeExpires"];
+	        this.deviceCode = source["deviceCode"];
+	        this.controlPassword = source["controlPassword"];
 	        this.address = source["address"];
-	        this.pending = this.convertValues(source["pending"], DesktopPending);
 	    }
-
-		convertValues(a: any, classs: any, asMap: boolean = false): any {
-		    if (!a) {
-		        return a;
-		    }
-		    if (a.slice && a.map) {
-		        return (a as any[]).map(elem => this.convertValues(elem, classs));
-		    } else if ("object" === typeof a) {
-		        if (asMap) {
-		            for (const key of Object.keys(a)) {
-		                a[key] = new classs(a[key]);
-		            }
-		            return a;
-		        }
-		        return new classs(a);
-		    }
-		    return a;
-		}
 	}
 	export class TunnelStatus {
 	    running: boolean;
@@ -132,6 +96,8 @@ export namespace main {
 	}
 	export class Settings {
 	    nodeName: string;
+	    deviceCode: string;
+	    controlPassword: string;
 	    token: string;
 	    openP2pPath: string;
 	    startOnBoot: boolean;
@@ -144,6 +110,8 @@ export namespace main {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.nodeName = source["nodeName"];
+	        this.deviceCode = source["deviceCode"];
+	        this.controlPassword = source["controlPassword"];
 	        this.token = source["token"];
 	        this.openP2pPath = source["openP2pPath"];
 	        this.startOnBoot = source["startOnBoot"];
@@ -267,7 +235,6 @@ export namespace main {
 	        this.delta = source["delta"];
 	    }
 	}
-
 
 
 

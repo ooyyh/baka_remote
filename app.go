@@ -35,11 +35,13 @@ type App struct {
 }
 
 type Settings struct {
-	NodeName    string `json:"nodeName"`
-	Token       string `json:"token"`
-	OpenP2PPath string `json:"openP2pPath"`
-	StartOnBoot bool   `json:"startOnBoot"`
-	Peers       []Peer `json:"peers"`
+	NodeName        string `json:"nodeName"`
+	DeviceCode      string `json:"deviceCode"`
+	ControlPassword string `json:"controlPassword"`
+	Token           string `json:"token"`
+	OpenP2PPath     string `json:"openP2pPath"`
+	StartOnBoot     bool   `json:"startOnBoot"`
+	Peers           []Peer `json:"peers"`
 }
 
 type Peer struct {
@@ -71,7 +73,6 @@ func NewApp() *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.desktopAgent.onPending = nil
 	cleanupStaleWorkDirs()
 	settings, err := loadSettings()
 	if err == nil {
@@ -83,6 +84,47 @@ func (a *App) startup(ctx context.Context) {
 	if a.settings.NodeName == "" {
 		a.settings.NodeName = defaultNodeName()
 		needsSave = true
+	}
+	if a.settings.DeviceCode == "" {
+		code, err := newDesktopDeviceCode()
+		if err != nil {
+			a.startupNotice = "生成设备码失败：" + err.Error()
+		} else {
+			a.settings.DeviceCode = code
+			needsSave = true
+		}
+	}
+	if a.settings.DeviceCode != "" && validateDesktopDeviceCode(normalizeDesktopDeviceCode(a.settings.DeviceCode)) != nil {
+		code, err := newDesktopDeviceCode()
+		if err != nil {
+			a.startupNotice = "修复设备码失败：" + err.Error()
+		} else {
+			a.settings.DeviceCode = code
+			needsSave = true
+		}
+	}
+	if a.settings.ControlPassword == "" {
+		password, err := newDesktopControlPassword()
+		if err != nil {
+			a.startupNotice = "生成远控密码失败：" + err.Error()
+		} else {
+			a.settings.ControlPassword = password
+			needsSave = true
+		}
+	}
+	if a.settings.ControlPassword != "" && len(normalizeDesktopControlPassword(a.settings.ControlPassword)) < 12 {
+		password, err := newDesktopControlPassword()
+		if err != nil {
+			a.startupNotice = "修复远控密码失败：" + err.Error()
+		} else {
+			a.settings.ControlPassword = password
+			needsSave = true
+		}
+	}
+	if a.settings.DeviceCode != "" && a.settings.ControlPassword != "" {
+		if err := a.desktopAgent.ConfigureCredentials(a.settings.DeviceCode, a.settings.ControlPassword); err != nil {
+			a.startupNotice = "初始化远控凭证失败：" + err.Error()
+		}
 	}
 	if a.settings.OpenP2PPath == "" {
 		a.settings.OpenP2PPath = findOpenP2P()
@@ -140,10 +182,17 @@ func (a *App) State() AppState {
 	}
 	hasToken := strings.TrimSpace(settings.Token) != ""
 	settings.Token = ""
-	return AppState{Settings: settings, HasToken: hasToken, OpenP2PInstalled: installed, OpenP2PVersion: version, Tunnel: a.manager.Status(), Host: a.host.Status(), Platform: runtime.GOOS, StartupNotice: a.startupNotice, DesktopHost: a.desktopAgent.State(), DesktopViewer: a.desktopController.State()}
+	password := settings.ControlPassword
+	settings.ControlPassword = ""
+	desktopHost := a.desktopAgent.State()
+	desktopHost.DeviceCode = settings.DeviceCode
+	desktopHost.ControlPassword = password
+	return AppState{Settings: settings, HasToken: hasToken, OpenP2PInstalled: installed, OpenP2PVersion: version, Tunnel: a.manager.Status(), Host: a.host.Status(), Platform: runtime.GOOS, StartupNotice: a.startupNotice, DesktopHost: desktopHost, DesktopViewer: a.desktopController.State()}
 }
 
 func (a *App) SaveSettings(input Settings) (AppState, error) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
 	input.NodeName = normalizeNodeName(input.NodeName)
 	if len(input.NodeName) < 8 || len(input.NodeName) > 31 {
 		return a.State(), errors.New("设备名称需为 8–31 位字母、数字或连字符")
@@ -155,6 +204,16 @@ func (a *App) SaveSettings(input Settings) (AppState, error) {
 		if _, err := strconv.ParseUint(input.Token, 10, 64); err != nil {
 			return a.State(), errors.New("OpenP2P Token 需为数字")
 		}
+	}
+	input.DeviceCode = normalizeDesktopDeviceCode(input.DeviceCode)
+	input.ControlPassword = normalizeDesktopControlPassword(input.ControlPassword)
+	if input.DeviceCode != "" {
+		if err := validateDesktopDeviceCode(input.DeviceCode); err != nil {
+			return a.State(), err
+		}
+	}
+	if input.ControlPassword != "" && len(input.ControlPassword) < 12 {
+		return a.State(), errors.New("控制密码至少需要 12 位")
 	}
 	if input.OpenP2PPath != "" {
 		abs, err := filepath.Abs(input.OpenP2PPath)
@@ -170,21 +229,55 @@ func (a *App) SaveSettings(input Settings) (AppState, error) {
 		}
 	}
 	a.mu.Lock()
-	if input.OpenP2PPath == "" {
-		input.OpenP2PPath = a.settings.OpenP2PPath
+	previous := a.settings
+	merged := a.settings
+	if input.OpenP2PPath != "" {
+		merged.OpenP2PPath = input.OpenP2PPath
 	}
-	if input.Token == "" {
-		input.Token = a.settings.Token
+	if input.Token != "" {
+		merged.Token = input.Token
+	}
+	if input.DeviceCode != "" {
+		merged.DeviceCode = input.DeviceCode
+	}
+	if input.ControlPassword != "" {
+		merged.ControlPassword = input.ControlPassword
+	}
+	merged.NodeName = input.NodeName
+	merged.StartOnBoot = input.StartOnBoot
+	merged.Peers = input.Peers
+	a.mu.Unlock()
+	if err := validateDesktopDeviceCode(merged.DeviceCode); err != nil {
+		return a.State(), err
+	}
+	if len(merged.ControlPassword) < 12 {
+		return a.State(), errors.New("控制密码至少需要 12 位")
+	}
+	credentialsChanged := merged.DeviceCode != previous.DeviceCode || merged.ControlPassword != previous.ControlPassword
+	configured := false
+	if credentialsChanged && a.desktopAgent != nil {
+		if a.desktopAgent.State().Running {
+			return a.State(), errors.New("本机桌面服务运行中不能修改设备凭证")
+		}
+		if err := a.desktopAgent.ConfigureCredentials(merged.DeviceCode, merged.ControlPassword); err != nil {
+			return a.State(), err
+		}
+		configured = true
 	}
 	if err := applyStartup(input.StartOnBoot); err != nil && input.StartOnBoot {
-		a.mu.Unlock()
+		if configured {
+			a.desktopAgent.RestoreCredentials(previous.DeviceCode, previous.ControlPassword)
+		}
 		return a.State(), err
 	}
-	if err := saveSettings(input); err != nil {
-		a.mu.Unlock()
+	if err := saveSettings(merged); err != nil {
+		if configured {
+			a.desktopAgent.RestoreCredentials(previous.DeviceCode, previous.ControlPassword)
+		}
 		return a.State(), err
 	}
-	a.settings = input
+	a.mu.Lock()
+	a.settings = merged
 	a.mu.Unlock()
 	return a.State(), nil
 }
@@ -324,7 +417,7 @@ func (a *App) StartDesktopHost() (DesktopHostState, error) {
 		}
 		a.mu.Unlock()
 	}()
-	if _, err := a.host.StartHost(settings.OpenP2PPath, settings.Token, settings.NodeName); err != nil {
+	if _, err := a.host.StartHost(settings.OpenP2PPath, settings.Token, settings.DeviceCode); err != nil {
 		return DesktopHostState{}, err
 	}
 	if err := a.host.WaitConnected(startCtx, 30*time.Second); err != nil {
@@ -386,18 +479,28 @@ func (a *App) StopDesktopHost() (DesktopHostState, error) {
 	return a.desktopAgent.State(), err
 }
 
-func (a *App) ApproveDesktopPairing(id string, approved bool) error {
-	err := a.desktopAgent.Approve(id, approved)
-	if err == nil && a.ctx != nil {
-		wailsruntime.EventsEmit(a.ctx, "desktop:pair-resolved", id)
-	}
-	return err
-}
-
-func (a *App) RenewDesktopPairingCode() (DesktopHostState, error) {
+func (a *App) RotateDesktopControlPassword() (DesktopHostState, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
-	return a.desktopAgent.RenewPairingCode()
+	state, err := a.desktopAgent.RotateControlPassword()
+	if err != nil {
+		return state, err
+	}
+	a.mu.Lock()
+	previous := a.settings.ControlPassword
+	previousDeviceCode := a.settings.DeviceCode
+	updated := a.settings
+	updated.ControlPassword = state.ControlPassword
+	saveErr := saveSettings(updated)
+	if saveErr == nil {
+		a.settings = updated
+	}
+	a.mu.Unlock()
+	if saveErr != nil {
+		a.desktopAgent.RestoreCredentials(previousDeviceCode, previous)
+		return a.State().DesktopHost, saveErr
+	}
+	return a.State().DesktopHost, nil
 }
 
 func (a *App) startDesktopHostMonitor() {
@@ -438,36 +541,38 @@ func (a *App) stopDesktopHostMonitor() {
 	}
 }
 
-func (a *App) StartDesktopViewer(peerID, accessCode string) (DesktopViewerState, error) {
+func (a *App) StartDesktopViewerByCredentials(deviceCode, password string) (DesktopViewerState, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 	if !desktopSupported() {
-		return DesktopViewerState{}, errors.New("内置桌面控制端目前支持 Windows")
+		return DesktopViewerState{}, errors.New("内置远程控制目前支持 Windows")
 	}
-	if a.manager.Status().Running || a.host.Status().Running || a.desktopAgent.State().Running {
-		return DesktopViewerState{}, errors.New("当前有其他 OpenP2P 会话，请先结束后再开始桌面控制")
+	if a.ctx == nil {
+		return DesktopViewerState{}, errors.New("应用尚未启动")
+	}
+	deviceCode = normalizeDesktopDeviceCode(deviceCode)
+	password = normalizeDesktopControlPassword(password)
+	if err := validateDesktopDeviceCode(deviceCode); err != nil {
+		return DesktopViewerState{}, err
+	}
+	if len(password) < 12 {
+		return DesktopViewerState{}, errors.New("控制密码至少需要 12 位")
+	}
+	if a.manager.Status().Running || a.host.Status().Running || a.desktopAgent.State().Running || a.desktopController.State().Running {
+		return DesktopViewerState{}, errors.New("当前已有活动会话，请先结束后再开始远控")
 	}
 	a.mu.Lock()
 	settings := a.settings
-	settings.Peers = append([]Peer(nil), a.settings.Peers...)
 	a.mu.Unlock()
-	var peer *Peer
-	for i := range settings.Peers {
-		if settings.Peers[i].ID == peerID {
-			peer = &settings.Peers[i]
-			break
-		}
-	}
-	if peer == nil || peer.Protocol != "tcp" || peer.Port != desktopAgentPort {
-		return DesktopViewerState{}, errors.New("请选择服务端口为 32189 的内置桌面设备")
-	}
-	if peer.Host != "127.0.0.1" && peer.Host != "localhost" {
-		return DesktopViewerState{}, errors.New("内置桌面服务目标地址必须为远端本机回环地址")
-	}
 	if settings.Token == "" || settings.OpenP2PPath == "" {
-		return DesktopViewerState{}, errors.New("请先配置并安装 OpenP2P")
+		return DesktopViewerState{}, errors.New("请先配置 OpenP2P Token 和客户端")
 	}
-	return a.desktopController.Start(a.ctx, a.manager, settings.OpenP2PPath, settings.Token, settings.NodeName, *peer, accessCode)
+	localPort, err := nextDesktopLocalPort()
+	if err != nil {
+		return DesktopViewerState{}, err
+	}
+	peer := Peer{ID: deviceCode, Name: deviceCode, NodeName: deviceCode, Protocol: "tcp", Host: "127.0.0.1", Port: desktopAgentPort, LocalPort: localPort}
+	return a.desktopController.Start(a.ctx, a.manager, settings.OpenP2PPath, settings.Token, settings.NodeName, peer, password)
 }
 
 func (a *App) DesktopViewerCommand(input DesktopInput) error { return a.desktopController.Send(input) }
@@ -541,17 +646,6 @@ func (a *App) DeletePeer(id string) (AppState, error) {
 }
 
 func (a *App) GetState() AppState { return a.State() }
-
-func (a *App) OpenRDP() error {
-	status := a.manager.Status()
-	if !status.Running {
-		return errors.New("请先建立远程连接")
-	}
-	if status.Protocol != "tcp" || !strings.HasSuffix(status.TargetAddress, ":3389") {
-		return errors.New("当前连接并非 Windows 远程桌面服务")
-	}
-	return openRDP(status.LocalAddress)
-}
 
 func (a *App) PickOpenP2P() (string, error) {
 	if a.ctx == nil {

@@ -16,32 +16,27 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/kbinani/screenshot"
-	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/image/draw"
 )
 
 const desktopAgentPort = 32189
-const desktopPairCodeTTL = 5 * time.Minute
 const desktopSessionTTL = 5 * time.Minute
 const desktopSessionIdleTimeout = 30 * time.Second
-const desktopFrameInterval = 450 * time.Millisecond
+const desktopFrameInterval = 100 * time.Millisecond
 const desktopMaxConnections = 8
+const desktopAuthFailureLimit = 8
+const desktopAuthLockout = 30 * time.Second
 
-type DesktopPending struct {
-	ID        string `json:"id"`
-	Remote    string `json:"remote"`
-	CreatedAt string `json:"createdAt"`
-}
 type DesktopHostState struct {
-	Running     bool             `json:"running"`
-	AccessCode  string           `json:"accessCode"`
-	CodeExpires string           `json:"codeExpires"`
-	Address     string           `json:"address"`
-	Pending     []DesktopPending `json:"pending"`
+	Running         bool   `json:"running"`
+	DeviceCode      string `json:"deviceCode"`
+	ControlPassword string `json:"controlPassword"`
+	Address         string `json:"address"`
 }
 type DesktopViewerState struct {
 	Running      bool   `json:"running"`
@@ -67,10 +62,11 @@ type DesktopInput struct {
 }
 
 type desktopWireRequest struct {
-	Type         string        `json:"type"`
-	AccessCode   string        `json:"accessCode,omitempty"`
-	SessionToken string        `json:"sessionToken,omitempty"`
-	Input        *DesktopInput `json:"input,omitempty"`
+	Type            string        `json:"type"`
+	DeviceCode      string        `json:"deviceCode,omitempty"`
+	ControlPassword string        `json:"controlPassword,omitempty"`
+	SessionToken    string        `json:"sessionToken,omitempty"`
+	Input           *DesktopInput `json:"input,omitempty"`
 }
 type desktopWireResponse struct {
 	OK           bool   `json:"ok"`
@@ -82,35 +78,31 @@ type desktopWireResponse struct {
 	OriginX      int    `json:"originX,omitempty"`
 	OriginY      int    `json:"originY,omitempty"`
 }
-type pendingApproval struct {
-	info     DesktopPending
-	expires  time.Time
-	answer   chan struct{}
-	resolved bool
-	approved bool
+type DesktopAgent struct {
+	mu              sync.Mutex
+	inputMu         sync.Mutex
+	writeMu         sync.Mutex
+	stopping        bool
+	stopDone        chan struct{}
+	ctx             context.Context
+	listener        net.Listener
+	cancel          context.CancelFunc
+	done            chan struct{}
+	deviceCode      string
+	controlPassword string
+	sessions        map[string]time.Time
+	authFailures    map[string]desktopAuthFailure
+	connections     map[net.Conn]struct{}
+	handlers        sync.WaitGroup
+	listenAddress   string
+	captureFrame    func() (desktopWireResponse, error)
+	applyInput      func(DesktopInput) error
+	pressedKeys     map[string]map[uint16]struct{}
 }
 
-type DesktopAgent struct {
-	mu            sync.Mutex
-	inputMu       sync.Mutex
-	stopping      bool
-	stopDone      chan struct{}
-	ctx           context.Context
-	listener      net.Listener
-	cancel        context.CancelFunc
-	done          chan struct{}
-	code          string
-	codeExpires   time.Time
-	failedPairs   int
-	pending       map[string]*pendingApproval
-	sessions      map[string]time.Time
-	connections   map[net.Conn]struct{}
-	handlers      sync.WaitGroup
-	listenAddress string
-	captureFrame  func() (desktopWireResponse, error)
-	applyInput    func(DesktopInput) error
-	onPending     func(DesktopPending)
-	pressedKeys   map[string]map[uint16]struct{}
+type desktopAuthFailure struct {
+	count       int
+	blockedTill time.Time
 }
 
 func NewDesktopAgent() *DesktopAgent {
@@ -118,7 +110,79 @@ func NewDesktopAgent() *DesktopAgent {
 }
 
 func newDesktopAgent(address string) *DesktopAgent {
-	return &DesktopAgent{pending: make(map[string]*pendingApproval), sessions: make(map[string]time.Time), connections: make(map[net.Conn]struct{}), pressedKeys: make(map[string]map[uint16]struct{}), listenAddress: address, captureFrame: captureDesktopFrame, applyInput: applyDesktopInput}
+	return &DesktopAgent{sessions: make(map[string]time.Time), authFailures: make(map[string]desktopAuthFailure), connections: make(map[net.Conn]struct{}), pressedKeys: make(map[string]map[uint16]struct{}), listenAddress: address, captureFrame: captureDesktopFrame, applyInput: applyDesktopInput}
+}
+
+func newDesktopDeviceCode() (string, error) {
+	var data [8]byte
+	if _, err := rand.Read(data[:]); err != nil {
+		return "", err
+	}
+	return "baka-" + hex.EncodeToString(data[:]), nil
+}
+
+func newDesktopControlPassword() (string, error) {
+	var data [24]byte
+	if _, err := rand.Read(data[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(data[:]), nil
+}
+
+func normalizeDesktopDeviceCode(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+func normalizeDesktopControlPassword(value string) string { return strings.TrimSpace(value) }
+
+func validateDesktopDeviceCode(value string) error {
+	if len(value) < 8 || len(value) > 31 {
+		return errors.New("设备码需要 8–31 位")
+	}
+	for _, ch := range value {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+			return errors.New("设备码只允许小写字母、数字和连字符")
+		}
+	}
+	return nil
+}
+
+func nextDesktopLocalPort() (int, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("分配本地远控端口失败：%w", err)
+	}
+	defer listener.Close()
+	address, ok := listener.Addr().(*net.TCPAddr)
+	if !ok || address.Port < 1024 {
+		return 0, errors.New("无法分配可用本地远控端口")
+	}
+	return address.Port, nil
+}
+
+func (d *DesktopAgent) ConfigureCredentials(deviceCode, password string) error {
+	deviceCode = normalizeDesktopDeviceCode(deviceCode)
+	password = normalizeDesktopControlPassword(password)
+	if err := validateDesktopDeviceCode(deviceCode); err != nil {
+		return err
+	}
+	if len(password) < 12 {
+		return errors.New("控制密码至少需要 12 位")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.listener != nil {
+		return errors.New("桌面服务运行中不能修改设备凭证")
+	}
+	d.deviceCode = deviceCode
+	d.controlPassword = password
+	return nil
+}
+
+func (d *DesktopAgent) RestoreCredentials(deviceCode, password string) {
+	d.mu.Lock()
+	d.deviceCode = normalizeDesktopDeviceCode(deviceCode)
+	d.controlPassword = normalizeDesktopControlPassword(password)
+	d.mu.Unlock()
 }
 
 func (d *DesktopAgent) Start(ctx context.Context) (DesktopHostState, error) {
@@ -149,18 +213,16 @@ func (d *DesktopAgent) Start(ctx context.Context) (DesktopHostState, error) {
 		d.mu.Unlock()
 		return DesktopHostState{}, fmt.Errorf("启动本机桌面服务失败：%w", err)
 	}
-	code, err := newPairingCode()
-	if err != nil {
+	if d.deviceCode == "" || d.controlPassword == "" {
 		_ = listener.Close()
 		d.mu.Unlock()
-		return DesktopHostState{}, err
+		return DesktopHostState{}, errors.New("桌面服务凭证尚未初始化")
 	}
 	serviceCtx, cancel := context.WithCancel(ctx)
-	d.ctx, d.listener, d.cancel, d.code, d.codeExpires = serviceCtx, listener, cancel, code, time.Now().Add(desktopPairCodeTTL)
-	d.failedPairs = 0
+	d.ctx, d.listener, d.cancel = serviceCtx, listener, cancel
 	d.done = make(chan struct{})
-	d.pending = make(map[string]*pendingApproval)
 	d.sessions = make(map[string]time.Time)
+	d.authFailures = make(map[string]desktopAuthFailure)
 	d.pressedKeys = make(map[string]map[uint16]struct{})
 	d.connections = make(map[net.Conn]struct{})
 	done := d.done
@@ -205,9 +267,6 @@ func (d *DesktopAgent) stop(expected context.Context) {
 	d.stopDone = make(chan struct{})
 	stopDone := d.stopDone
 	d.listener, d.cancel, d.done, d.ctx = nil, nil, nil, nil
-	d.code = ""
-	d.codeExpires = time.Time{}
-	d.pending = make(map[string]*pendingApproval)
 	d.sessions = make(map[string]time.Time)
 	for connection := range d.connections {
 		_ = connection.Close()
@@ -242,58 +301,23 @@ func (d *DesktopAgent) stateLocked() DesktopHostState {
 	if d.listener != nil {
 		address = d.listener.Addr().String()
 	}
-	accessCode, expires := "", ""
-	if d.listener != nil && time.Now().Before(d.codeExpires) {
-		accessCode = d.code
-		expires = d.codeExpires.Format(time.RFC3339)
-	}
-	state := DesktopHostState{Running: d.listener != nil, AccessCode: accessCode, CodeExpires: expires, Address: address, Pending: make([]DesktopPending, 0, len(d.pending))}
-	for _, pending := range d.pending {
-		state.Pending = append(state.Pending, pending.info)
-	}
-	return state
+	return DesktopHostState{Running: d.listener != nil, DeviceCode: d.deviceCode, ControlPassword: d.controlPassword, Address: address}
 }
 
-func (d *DesktopAgent) Approve(id string, approved bool) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	pending, ok := d.pending[id]
-	if !ok {
-		return errors.New("配对请求已过期")
-	}
-	if pending.resolved {
-		return errors.New("配对请求已处理")
-	}
-	if !time.Now().Before(pending.expires) {
-		delete(d.pending, id)
-		return errors.New("配对请求已过期")
-	}
-	pending.resolved = true
-	pending.approved = approved
-	select {
-	case pending.answer <- struct{}{}:
-		return nil
-	default:
-		return errors.New("配对请求已处理")
-	}
-}
-
-func (d *DesktopAgent) RenewPairingCode() (DesktopHostState, error) {
+func (d *DesktopAgent) RotateControlPassword() (DesktopHostState, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.listener == nil || d.ctx == nil || d.ctx.Err() != nil {
 		return d.stateLocked(), errors.New("本机桌面服务尚未运行")
 	}
-	if len(d.pending) > 0 || len(d.sessions) > 0 {
-		return d.stateLocked(), errors.New("有桌面请求或活动会话时不能刷新配对码")
+	if len(d.sessions) > 0 {
+		return d.stateLocked(), errors.New("有活动会话时不能刷新控制密码")
 	}
-	code, err := newPairingCode()
+	password, err := newDesktopControlPassword()
 	if err != nil {
 		return d.stateLocked(), err
 	}
-	d.code = code
-	d.codeExpires = time.Now().Add(desktopPairCodeTTL)
-	d.failedPairs = 0
+	d.controlPassword = password
 	return d.stateLocked(), nil
 }
 
@@ -329,8 +353,12 @@ func (d *DesktopAgent) serve(ctx context.Context, listener net.Listener, done ch
 func (d *DesktopAgent) handleConn(ctx context.Context, conn net.Conn) {
 	defer d.handlers.Done()
 	sessionToken := ""
+	connectionCtx, cancelConnection := context.WithCancel(ctx)
+	var frameHandlers sync.WaitGroup
 	defer func() {
+		cancelConnection()
 		_ = conn.Close()
+		frameHandlers.Wait()
 		if sessionToken != "" {
 			d.revoke(sessionToken)
 			d.releasePressedKeys(sessionToken)
@@ -347,30 +375,25 @@ func (d *DesktopAgent) handleConn(ctx context.Context, conn net.Conn) {
 		_ = encoder.Encode(desktopWireResponse{Error: "invalid request"})
 		return
 	}
-	if hello.Type != "pair" {
-		_ = encoder.Encode(desktopWireResponse{Error: "pairing is required"})
+	if hello.Type != "auth" {
+		_ = d.writeDesktopResponse(conn, encoder, desktopWireResponse{Error: "desktop authentication is required"})
 		return
 	}
-	approvalCtx, cancelApproval := context.WithCancel(ctx)
-	stopApprovalWatch := make(chan struct{})
-	approvalWatchDone := make(chan struct{})
-	go d.watchApprovalConnection(approvalCtx, cancelApproval, conn, reader, stopApprovalWatch, approvalWatchDone)
-	response, err := d.requestApproval(approvalCtx, conn.RemoteAddr().String(), hello.AccessCode)
-	close(stopApprovalWatch)
-	<-approvalWatchDone
-	cancelApproval()
+	response, err := d.authenticate(connectionCtx, conn.RemoteAddr().String(), hello.DeviceCode, hello.ControlPassword)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
-		_ = encoder.Encode(desktopWireResponse{Error: err.Error()})
-		return
-	}
-	if err := encoder.Encode(response); err != nil {
+		_ = d.writeDesktopResponse(conn, encoder, desktopWireResponse{Error: err.Error()})
 		return
 	}
 	sessionToken = response.SessionToken
+	if err := d.writeDesktopResponse(conn, encoder, response); err != nil {
+		return
+	}
 	_ = conn.SetDeadline(time.Time{})
-	lastFrame := time.Time{}
 	lastMove := time.Time{}
+	frameSlots := make(chan struct{}, 1)
+	var frameMu sync.Mutex
+	lastFrame := time.Time{}
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(desktopSessionIdleTimeout))
 		var request desktopWireRequest
@@ -385,35 +408,56 @@ func (d *DesktopAgent) handleConn(ctx context.Context, conn net.Conn) {
 		}
 		switch request.Type {
 		case "frame":
-			if !lastFrame.IsZero() && time.Since(lastFrame) < desktopFrameInterval {
-				delay := time.Until(lastFrame.Add(desktopFrameInterval))
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
+			select {
+			case frameSlots <- struct{}{}:
+			default:
+				if err := d.writeDesktopResponse(conn, encoder, desktopWireResponse{Error: "desktop frame is busy"}); err != nil {
 					return
-				case <-timer.C:
 				}
+				continue
 			}
-			lastFrame = time.Now()
-			if ctx.Err() != nil {
-				return
-			}
-			d.mu.Lock()
-			capture := d.captureFrame
-			d.mu.Unlock()
-			frame, err := capture()
-			if err != nil {
-				_ = encoder.Encode(desktopWireResponse{Error: err.Error()})
-				return
-			}
-			if err := validateDesktopFrame(frame); err != nil {
-				_ = encoder.Encode(desktopWireResponse{Error: err.Error()})
-				return
-			}
-			if encoder.Encode(frame) != nil {
-				return
-			}
+			frameHandlers.Add(1)
+			go func() {
+				defer frameHandlers.Done()
+				defer func() { <-frameSlots }()
+				frameMu.Lock()
+				delay := time.Duration(0)
+				if !lastFrame.IsZero() {
+					delay = time.Until(lastFrame.Add(desktopFrameInterval))
+					if delay < 0 {
+						delay = 0
+					}
+				}
+				frameMu.Unlock()
+				if delay > 0 {
+					timer := time.NewTimer(delay)
+					defer timer.Stop()
+					select {
+					case <-connectionCtx.Done():
+						return
+					case <-timer.C:
+					}
+				}
+				frameMu.Lock()
+				lastFrame = time.Now()
+				frameMu.Unlock()
+				if connectionCtx.Err() != nil {
+					return
+				}
+				d.mu.Lock()
+				capture := d.captureFrame
+				d.mu.Unlock()
+				frame, captureErr := capture()
+				if captureErr != nil {
+					_ = d.writeDesktopResponse(conn, encoder, desktopWireResponse{Error: captureErr.Error()})
+					return
+				}
+				if frameErr := validateDesktopFrame(frame); frameErr != nil {
+					_ = d.writeDesktopResponse(conn, encoder, desktopWireResponse{Error: frameErr.Error()})
+					return
+				}
+				_ = d.writeDesktopResponse(conn, encoder, frame)
+			}()
 		case "input":
 			if request.Input == nil || validateDesktopInput(*request.Input) != nil {
 				return
@@ -431,142 +475,72 @@ func (d *DesktopAgent) handleConn(ctx context.Context, conn net.Conn) {
 			d.revoke(response.SessionToken)
 			return
 		default:
-			if encoder.Encode(desktopWireResponse{Error: "unsupported request"}) != nil {
+			if d.writeDesktopResponse(conn, encoder, desktopWireResponse{Error: "unsupported request"}) != nil {
 				return
 			}
 		}
 	}
 }
 
-func (d *DesktopAgent) watchApprovalConnection(ctx context.Context, cancel context.CancelFunc, conn net.Conn, reader *bufio.Reader, stop <-chan struct{}, done chan<- struct{}) {
-	defer close(done)
-	var probe [1]byte
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ctx.Done():
-			return
-		default:
-		}
-		if reader.Buffered() > 0 {
-			cancel()
-			return
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-		if n, err := conn.Read(probe[:]); n > 0 {
-			cancel()
-			return
-		} else if err != nil {
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				continue
-			}
-			cancel()
-			return
-		} else {
-			cancel()
-			return
-		}
-	}
+func (d *DesktopAgent) writeDesktopResponse(conn net.Conn, encoder *json.Encoder, response desktopWireResponse) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	err := encoder.Encode(response)
+	_ = conn.SetWriteDeadline(time.Time{})
+	return err
 }
 
-func (d *DesktopAgent) requestApproval(ctx context.Context, remote, suppliedCode string) (desktopWireResponse, error) {
+func (d *DesktopAgent) authenticate(ctx context.Context, remote, suppliedDeviceCode, suppliedPassword string) (desktopWireResponse, error) {
+	remote = desktopAuthKey(remote)
+	now := time.Now()
 	d.mu.Lock()
-	code, expires := d.code, d.codeExpires
+	deviceCode, controlPassword := d.deviceCode, d.controlPassword
 	if ctx.Err() != nil || d.listener == nil || d.ctx == nil || d.ctx.Err() != nil {
 		d.mu.Unlock()
 		return desktopWireResponse{}, errors.New("本机桌面服务已关闭或连接请求已取消")
 	}
-	if d.failedPairs >= 8 {
+	if failure, ok := d.authFailures[remote]; ok && now.Before(failure.blockedTill) {
 		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("配对尝试次数过多，请重新启动本机桌面服务")
+		return desktopWireResponse{}, errors.New("认证尝试过多，请稍后重试")
 	}
-	if len(d.sessions)+len(d.pending) >= 1 {
+	if len(d.sessions) >= 1 {
 		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("本机已有等待批准或活动的桌面会话")
+		return desktopWireResponse{}, errors.New("本机已有活动的桌面会话")
 	}
-	if code == "" || !time.Now().Before(expires) || subtle.ConstantTimeCompare([]byte(code), []byte(suppliedCode)) != 1 {
-		d.failedPairs++
-		exhausted := d.failedPairs >= 8
-		if !time.Now().Before(expires) {
-			d.code = ""
-			d.codeExpires = time.Time{}
+	if deviceCode == "" || controlPassword == "" || subtle.ConstantTimeCompare([]byte(deviceCode), []byte(normalizeDesktopDeviceCode(suppliedDeviceCode))) != 1 || subtle.ConstantTimeCompare([]byte(controlPassword), []byte(normalizeDesktopControlPassword(suppliedPassword))) != 1 {
+		failure := d.authFailures[remote]
+		failure.count++
+		if failure.count >= desktopAuthFailureLimit {
+			failure.count = 0
+			failure.blockedTill = now.Add(desktopAuthLockout)
 		}
+		d.authFailures[remote] = failure
 		d.mu.Unlock()
-		if exhausted {
-			return desktopWireResponse{}, errors.New("配对尝试次数过多，请刷新配对码")
-		}
-		return desktopWireResponse{}, errors.New("配对码错误、已过期或服务已关闭")
+		return desktopWireResponse{}, errors.New("设备码或控制密码错误")
 	}
+	delete(d.authFailures, remote)
 	d.mu.Unlock()
-	var idBytes [16]byte
 	var tokenBytes [32]byte
-	if _, err := rand.Read(idBytes[:]); err != nil {
-		return desktopWireResponse{}, err
-	}
 	if _, err := rand.Read(tokenBytes[:]); err != nil {
 		return desktopWireResponse{}, err
 	}
-	id, token := hex.EncodeToString(idBytes[:]), hex.EncodeToString(tokenBytes[:])
-	createdAt := time.Now()
-	requestCtx, cancelRequest := context.WithCancel(ctx)
-	defer cancelRequest()
-	pending := &pendingApproval{info: DesktopPending{ID: id, Remote: remote, CreatedAt: createdAt.Format(time.RFC3339)}, expires: createdAt.Add(60 * time.Second), answer: make(chan struct{}, 1)}
+	token := hex.EncodeToString(tokenBytes[:])
 	d.mu.Lock()
-	if requestCtx.Err() != nil || d.listener == nil || d.ctx == nil || d.ctx.Err() != nil || d.code != code || !time.Now().Before(d.codeExpires) {
+	if ctx.Err() != nil || d.listener == nil || d.ctx == nil || d.ctx.Err() != nil || len(d.sessions) >= 1 {
 		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("配对码已失效或本机桌面服务已关闭")
-	}
-	if len(d.sessions)+len(d.pending) >= 1 {
-		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("本机已有等待批准或活动的桌面会话")
-	}
-	d.pending[id] = pending
-	hostCtx := d.ctx
-	d.mu.Unlock()
-	d.mu.Lock()
-	onPending := d.onPending
-	d.mu.Unlock()
-	if onPending != nil {
-		onPending(pending.info)
-	} else if hostCtx != nil {
-		wailsruntime.EventsEmit(hostCtx, "desktop:pair-request", pending.info)
-	}
-	timer := time.NewTimer(time.Until(pending.expires))
-	defer timer.Stop()
-	select {
-	case <-pending.answer:
-	case <-requestCtx.Done():
-		d.mu.Lock()
-		if d.pending[id] == pending {
-			delete(d.pending, id)
-		}
-		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("桌面连接请求已取消")
-	case <-timer.C:
-	}
-	d.mu.Lock()
-	if d.pending[id] != pending || requestCtx.Err() != nil || d.listener == nil || d.ctx == nil || d.ctx.Err() != nil {
-		delete(d.pending, id)
-		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("桌面服务已关闭或连接请求已取消")
-	}
-	delete(d.pending, id)
-	if !pending.resolved || !time.Now().Before(pending.expires) {
-		d.failedPairs++
-		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("配对请求已超时")
-	}
-	if !pending.approved {
-		d.failedPairs++
-		d.mu.Unlock()
-		return desktopWireResponse{}, errors.New("本机用户拒绝了远程控制请求")
+		return desktopWireResponse{}, errors.New("桌面服务已关闭或已有活动会话")
 	}
 	d.sessions[token] = time.Now().Add(desktopSessionTTL)
-	d.code = ""
-	d.codeExpires = time.Time{}
 	d.mu.Unlock()
 	return desktopWireResponse{OK: true, SessionToken: token}, nil
+}
+
+func desktopAuthKey(remote string) string {
+	if host, _, err := net.SplitHostPort(remote); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(remote)
 }
 
 func (d *DesktopAgent) authorized(token string, renew bool) bool {
@@ -699,15 +673,6 @@ func (w *jpegEncoderLimit) Write(data []byte) (int, error) {
 	n, err := w.writer.Write(data)
 	w.written += n
 	return n, err
-}
-
-func newPairingCode() (string, error) {
-	var data [4]byte
-	if _, err := rand.Read(data[:]); err != nil {
-		return "", err
-	}
-	value := uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
-	return fmt.Sprintf("%08d", value%100000000), nil
 }
 
 func readDesktopRequest(reader *bufio.Reader, request *desktopWireRequest, limit int) error {

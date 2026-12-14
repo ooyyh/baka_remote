@@ -6,10 +6,6 @@ export function AddDevice(arg1) {
   return window['go']['main']['App']['AddDevice'](arg1);
 }
 
-export function ApproveDesktopPairing(arg1, arg2) {
-  return window['go']['main']['App']['ApproveDesktopPairing'](arg1, arg2);
-}
-
 export function CancelDesktopHostStart() {
   return window['go']['main']['App']['CancelDesktopHostStart']();
 }
@@ -46,10 +42,6 @@ export function InstallOpenP2P() {
   return window['go']['main']['App']['InstallOpenP2P']();
 }
 
-export function OpenRDP() {
-  return window['go']['main']['App']['OpenRDP']();
-}
-
 export function PickOpenP2P() {
   return window['go']['main']['App']['PickOpenP2P']();
 }
@@ -62,8 +54,8 @@ export function PickTransferSavePath(arg1) {
   return window['go']['main']['App']['PickTransferSavePath'](arg1);
 }
 
-export function RenewDesktopPairingCode() {
-  return window['go']['main']['App']['RenewDesktopPairingCode']();
+export function RotateDesktopControlPassword() {
+  return window['go']['main']['App']['RotateDesktopControlPassword']();
 }
 
 export function SavePeer(arg1) {
@@ -78,8 +70,8 @@ export function StartDesktopHost() {
   return window['go']['main']['App']['StartDesktopHost']();
 }
 
-export function StartDesktopViewer(arg1, arg2) {
-  return window['go']['main']['App']['StartDesktopViewer'](arg1, arg2);
+export function StartDesktopViewerByCredentials(arg1, arg2) {
+  return window['go']['main']['App']['StartDesktopViewerByCredentials'](arg1, arg2);
 }
 
 export function StartHost() {

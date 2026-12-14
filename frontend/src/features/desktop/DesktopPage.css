@@ -1,0 +1,45 @@
+.desktop-quick-card,.desktop-sharing-card,.desktop-viewer-card { margin:0 0 14px; border:1px solid #283449; border-radius:12px; background:linear-gradient(135deg,#121b29,#101722); box-shadow:0 10px 30px #0509122b; }
+.desktop-quick-card { display:flex; align-items:flex-start; gap:15px; padding:20px; }
+.desktop-quick-icon { width:44px; height:44px; flex:0 0 auto; display:grid; place-items:center; color:#c9bcff; border:1px solid #8171d070; border-radius:12px; background:#5a4a9b38; }
+.desktop-quick-copy { min-width:0; flex:1; }
+.desktop-quick-copy h2 { margin:0 0 5px; color:#edf0f8; font-size:15px; }
+.desktop-quick-copy>p { margin:0; color:#9ca8b9; font-size:11px; line-height:1.55; }
+.credential-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin-top:15px; max-width:570px; }
+.credential-item { position:relative; min-width:0; display:grid; gap:6px; padding:11px 12px; border:1px solid #2e3b50; border-radius:8px; background:#0d1520; color:inherit; text-align:left; cursor:pointer; transition:border-color .18s,background .18s; }
+.credential-item:hover { border-color:#7664bd; background:#131d2b; }
+.credential-item span { color:#8694a9; font-size:10px; }
+.credential-item strong { overflow:hidden; color:#e4e8f2; font:600 12px var(--mono); text-overflow:ellipsis; white-space:nowrap; }
+.credential-item small { position:absolute; right:10px; bottom:10px; color:#aa9bf3; font-size:10px; }
+.credential-reveal { margin-top:8px; border:0; background:transparent; color:#a99af1; font-size:10px; cursor:pointer; }
+.desktop-quick-card>.primary-button,.desktop-quick-card>.secondary-button { min-width:112px; flex:0 0 auto; }
+.desktop-sharing-card { display:flex; align-items:center; justify-content:space-between; gap:15px; padding:14px 18px; border-color:#37604f; background:linear-gradient(100deg,#13271f,#111b25); }
+.desktop-sharing-card>div { min-width:0; display:grid; gap:5px; }
+.desktop-sharing-card strong { color:#b9efd4; font-size:12px; }
+.desktop-sharing-card p { margin:0; color:#8fae9f; font-size:10px; line-height:1.5; }
+.desktop-sharing-card .status-orb { margin-right:7px; }
+.desktop-viewer-card { padding:18px; }
+.desktop-connect-form { display:grid; gap:11px; max-width:650px; padding-top:5px; }
+.desktop-connect-form>.primary-button,.desktop-connect-form>.secondary-button { min-height:42px; cursor:pointer; }
+.desktop-connect-actions { display:flex; align-items:center; gap:9px; flex-wrap:wrap; padding-top:5px; }
+.desktop-connect-actions .primary-button { min-width:170px; }
+.desktop-consent-note { min-height:44px; display:flex; align-items:center; gap:8px; padding:10px 12px; border:1px solid #2c3b4d; border-radius:7px; background:#101b28; color:#9eabbc; font-size:10px; line-height:1.5; }
+.desktop-consent-note svg { flex:0 0 auto; color:#76d4a9; }
+.remote-screen-toolbar .secondary-button { min-height:36px; }
+.remote-screen { min-height:0; max-height:calc(100vh - 330px); aspect-ratio:16/9; }
+.remote-screen img { max-width:100%; max-height:100%; width:auto; height:auto; object-fit:contain; pointer-events:none; }
+.desktop-session-help { margin:9px 0 0; color:#8996aa; font-size:10px; }
+.desktop-pending-action { position:fixed;z-index:45;right:24px;bottom:22px;display:flex;align-items:center;gap:12px;max-width:min(560px,calc(100vw - 32px));padding:10px 12px;border:1px solid #73554b;border-radius:8px;background:#211b22;box-shadow:0 12px 36px #0008;color:#edcfbf;font-size:11px; }
+.desktop-pending-action span { overflow-wrap:anywhere; }
+.desktop-pending-action .secondary-button { min-height:36px;white-space:nowrap;cursor:pointer; }
+@media (max-width:640px) {
+  .desktop-quick-card { flex-wrap:wrap; padding:15px; }
+  .desktop-quick-copy { flex-basis:calc(100% - 59px); }
+  .desktop-quick-card>.primary-button,.desktop-quick-card>.secondary-button { margin-left:59px; }
+  .credential-grid { grid-template-columns:1fr; }
+  .desktop-sharing-card { align-items:flex-start; flex-wrap:wrap; }
+  .desktop-sharing-card .secondary-button { margin-left:0; }
+  .remote-screen-toolbar { flex-wrap:wrap; }
+  .remote-screen-toolbar>span:first-child { min-width:45%; }
+  .remote-screen-toolbar>.secondary-button { flex:1; }
+  .remote-screen { max-height:calc(100vh - 350px); }
+}

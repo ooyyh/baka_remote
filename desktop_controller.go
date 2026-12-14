@@ -40,17 +40,12 @@ func (c *DesktopController) State() DesktopViewerState {
 	return state
 }
 
-func (c *DesktopController) Start(appCtx context.Context, manager *TunnelManager, binary, token, node string, peer Peer, accessCode string) (DesktopViewerState, error) {
+func (c *DesktopController) Start(appCtx context.Context, manager *TunnelManager, binary, token, node string, peer Peer, controlPassword string) (DesktopViewerState, error) {
 	if !desktopSupported() {
-		return c.State(), errors.New("内置远程桌面目前支持 Windows")
+		return c.State(), errors.New("内置远程控制目前支持 Windows")
 	}
-	if len(accessCode) != 8 {
-		return c.State(), errors.New("请输入 8 位临时配对码")
-	}
-	for _, ch := range accessCode {
-		if ch < '0' || ch > '9' {
-			return c.State(), errors.New("配对码必须为数字")
-		}
+	if len(controlPassword) < 12 {
+		return c.State(), errors.New("请输入控制密码")
 	}
 	startCtx, cancel := context.WithCancel(appCtx)
 	c.mu.Lock()
@@ -113,12 +108,12 @@ func (c *DesktopController) Start(appCtx context.Context, manager *TunnelManager
 	encoder := json.NewEncoder(connection)
 	reader := bufio.NewReader(connection)
 	_ = connection.SetDeadline(time.Now().Add(70 * time.Second))
-	if err := encoder.Encode(desktopWireRequest{Type: "pair", AccessCode: accessCode}); err != nil {
+	if err := encoder.Encode(desktopWireRequest{Type: "auth", DeviceCode: peer.NodeName, ControlPassword: controlPassword}); err != nil {
 		return c.State(), err
 	}
 	response, err := readDesktopResponse(reader)
 	if err != nil {
-		return c.State(), fmt.Errorf("读取桌面批准响应失败：%w", err)
+		return c.State(), fmt.Errorf("读取桌面认证响应失败：%w", err)
 	}
 	if !response.OK {
 		return c.State(), errors.New(response.Error)
@@ -174,7 +169,7 @@ func (c *DesktopController) CancelStart() DesktopViewerState {
 
 func (c *DesktopController) readFrames(ctx context.Context, connection net.Conn, reader *bufio.Reader, done chan struct{}) {
 	defer close(done)
-	ticker := time.NewTicker(500 * time.Millisecond)
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
@@ -226,7 +221,7 @@ func (c *DesktopController) writeRequest(connection net.Conn, request desktopWir
 	if encoder == nil {
 		return errors.New("桌面会话已关闭")
 	}
-	if request.Type != "close" && request.Type != "pair" {
+	if request.Type != "close" && request.Type != "auth" {
 		request.SessionToken = token
 	}
 	_ = connection.SetWriteDeadline(time.Now().Add(3 * time.Second))
